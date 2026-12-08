@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatSize } from "../../lib/format";
-import { usedAt, type Flow, type Point } from "../../lib/history";
+import type { Flow, Point } from "../../lib/history";
 
 export interface Line {
   id: string;
@@ -79,6 +79,17 @@ function timeTicks(from: number, to: number): { t: number; label: string }[] {
   return out.slice(-6);
 }
 
+/** The drive at time `t`, read the way the line is drawn: straight between the two points around it. Null before the first. */
+function pointAt(points: Point[], t: number): Point | null {
+  const i = points.findIndex((p) => p.t > t);
+  if (i === 0) return null;
+  if (i < 0) return points[points.length - 1] ?? null;
+  const a = points[i - 1]!;
+  const b = points[i]!;
+  const k = (t - a.t) / Math.max(1, b.t - a.t);
+  return { ...a, t, used: a.used + (b.used - a.used) * k, total: a.total + (b.total - a.total) * k };
+}
+
 /** A rounded-top bar from the baseline: 4 px radius on the end away from it. */
 function bar(x: number, w: number, y0: number, y1: number): string {
   const up = y1 < y0;
@@ -116,11 +127,13 @@ export function TimeChart({ lines, focus, onFocus, flows, bucketMs, from, now, d
     if (w <= 0) return [];
     return lines.map((l) => {
       // one point before the view so the line enters from the edge
+      // the line enters at the left edge where it really is at `from`, so hover readings agree with it there too
       const firstIn = l.points.findIndex((p) => p.t >= from);
-      const pts = firstIn < 0 ? [] : l.points.slice(Math.max(0, firstIn - 1));
+      const edge = firstIn > 0 ? pointAt(l.points, from) : null;
+      const pts = firstIn < 0 ? [] : [...(edge ? [edge] : []), ...l.points.slice(firstIn)];
       const seg = (filter: (p: Point, i: number) => boolean) => {
         const sel = pts.filter(filter);
-        return sel.map((p, i) => `${i ? "L" : "M"}${Math.max(M.left, x(p.t)).toFixed(1)},${y(pctOf(p)).toFixed(1)}`).join("");
+        return sel.map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(pctOf(p)).toFixed(1)}`).join("");
       };
       const lastRebuilt = pts.reduce((a, p, i) => (p.rebuilt ? i : a), -1);
       const rebuilt = seg((_, i) => i <= lastRebuilt);
@@ -171,9 +184,9 @@ export function TimeChart({ lines, focus, onFocus, flows, bucketMs, from, now, d
   const tip = hover === null ? null : {
     x: x(hover),
     rows: lines
-      .map((l) => ({ l, v: usedAt(l.points, hover) }))
-      .filter((r) => r.v !== null)
-      .map(({ l, v }) => ({ id: l.id, name: l.name, color: l.color, used: v!, total: l.points[0]?.total ?? 0 })),
+      .map((l) => ({ l, p: pointAt(l.points, hover) }))
+      .filter((r) => r.p !== null)
+      .map(({ l, p }) => ({ id: l.id, name: l.name, color: l.color, used: p!.used, total: p!.total })),
     rebuilt: lines.find((l) => l.id === focus)?.points.some((p) => p.rebuilt && p.t >= hover) ?? false,
   };
 
