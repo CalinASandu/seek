@@ -1,0 +1,183 @@
+// Storage history, shaped for the Overview: one line per drive (the rebuilt past joined to the real samples),
+// what was added and removed per period, which folders moved, and when a drive fills up at this rate.
+import type { DriveHistory, PastMonth } from "../api/types";
+
+export const DAY = 86_400_000;
+
+export type Range = "30d" | "6m" | "1y" | "all";
+export const RANGES: { id: Range; label: string; ms: number; bucket: "day" | "week" | "month" }[] = [
+  { id: "30d", label: "30 days", ms: 30 * DAY, bucket: "day" },
+  { id: "6m", label: "6 months", ms: 182 * DAY, bucket: "week" },
+  { id: "1y", label: "1 year", ms: 365 * DAY, bucket: "month" },
+  { id: "all", label: "All", ms: Number.POSITIVE_INFINITY, bucket: "month" },
+];
+
+export interface Point {
+  t: number;
+  used: number;
+  total: number;
+  /** Rebuilt from file dates (before Seek kept track), not measured. */
+  rebuilt: boolean;
+}
+
+/**
+ * The line for one drive: measured samples, and before them the past rebuilt from file dates.
+ * The past only counts today's indexed files, so it ends below the real used space (system files, the pagefile,
+ * anything deleted since). It is lifted by that gap to meet the first real sample, or `now` when there is none.
+ */
+export function series(h: DriveHistory, past: PastMonth[], now: { t: number; used: number; total: number }): Point[] {
+  const real: Point[] = h.fill.map((s) => ({ t: s.timeMs, used: s.used, total: s.total, rebuilt: false }));
+  const anchor = real[0] ?? { ...now, rebuilt: false };
+  const months = [...past].sort((a, b) => a.monthMs - b.monthMs).filter((m) => m.monthMs < anchor.t);
+  if (months.length === 0) return real.length ? real : [anchor];
+  const arrived = months.map((m) => m.folders.reduce((a, [, b]) => a + b, 0));
+  const all = arrived.reduce((a, b) => a + b, 0);
+  const lift = anchor.used - all;
+  const out: Point[] = [];
+  let sum = 0;
+  months.forEach((m, i) => {
+    out.push({ t: m.monthMs, used: Math.max(0, lift + sum), total: anchor.total, rebuilt: true });
+    sum += arrived[i] ?? 0;
+  });
+  out.push({ ...anchor, rebuilt: true });
+  return real.length ? out.concat(real) : out;
+}
+
+/** The value of a line at `t` (the last point at or before it), or null before the line starts. */
+export function usedAt(points: Point[], t: number): number | null {
+  let v: number | null = null;
+  for (const p of points) {
+    if (p.t > t) break;
+    v = p.used;
+  }
+  return v;
+}
+
+export interface Flow {
+  start: number;
+  added: number;
+  removed: number;
+  rebuilt: boolean;
+}
+
+function bucketStart(t: number, bucket: "day" | "week" | "month"): number {
+  const d = new Date(t);
+  if (bucket === "month") return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  // weeks start on Monday
+  return bucket === "day" ? day : day - ((d.getDay() + 6) % 7) * DAY;
+}
+
+/** What went onto and off a drive per day / week / month, from each step of its line. */
+export function flows(points: Point[], from: number, bucket: "day" | "week" | "month"): Flow[] {
+  const map = new Map<number, Flow>();
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    if (b.t < from) continue;
+    const d = b.used - a.used;
+    // A rebuilt step is a whole month of arrivals: spread it over the buckets it spans, so weeks don't look empty.
+    const slices: [number, number][] = [];
+    if (b.rebuilt && bucket !== "month" && b.t - a.t > DAY) {
+      for (let t = a.t; t < b.t; t += bucket === "day" ? DAY : 7 * DAY) {
+        const end = Math.min(b.t, t + (bucket === "day" ? DAY : 7 * DAY));
+        slices.push([end, (d * (end - t)) / (b.t - a.t)]);
+      }
+    } else slices.push([b.t, d]);
+    for (const [t, v] of slices) {
+      if (t < from) continue;
+      const k = bucketStart(t, bucket);
+      const f = map.get(k) ?? { start: k, added: 0, removed: 0, rebuilt: b.rebuilt };
+      if (v > 0) f.added += v;
+      else f.removed -= v;
+      f.rebuilt &&= b.rebuilt;
+      map.set(k, f);
+    }
+  }
+  return [...map.values()].sort((x, y) => x.start - y.start);
+}
+
+export interface Mover {
+  path: string;
+  delta: number;
+  now: number;
+  /** The folder's size over the range, oldest first (for a sparkline). */
+  trail: number[];
+  /** From file dates (no snapshots yet): arrivals only. */
+  rebuilt: boolean;
+}
+
+/** The folders that grew or shrank most since `from`. Before two snapshots exist, the past's arrivals stand in. */
+export function movers(h: DriveHistory, past: PastMonth[], from: number, limit = 5): Mover[] {
+  const snaps = h.folders.filter((s) => s.dayMs >= from).sort((a, b) => a.dayMs - b.dayMs);
+  const firstSnap = snaps[0];
+  const last = snaps[snaps.length - 1];
+  if (snaps.length >= 2 && firstSnap && last) {
+    const first = new Map(firstSnap.folders);
+    return last.folders
+      .filter(([p]) => p !== "")
+      .map(([path, now]) => ({
+        path,
+        now,
+        delta: now - (first.get(path) ?? 0),
+        trail: snaps.map((s) => s.folders.find(([p]) => p === path)?.[1] ?? 0),
+        rebuilt: false,
+      }))
+      .filter((m) => Math.abs(m.delta) >= 1024 ** 3 / 10)
+      .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
+      .slice(0, limit);
+  }
+  const months = past.filter((m) => m.monthMs >= from).sort((a, b) => a.monthMs - b.monthMs);
+  const sums = new Map<string, number[]>();
+  months.forEach((m, i) => {
+    for (const [p, b] of m.folders) {
+      if (p === "") continue;
+      const arr = sums.get(p) ?? new Array(months.length).fill(0);
+      arr[i] += b;
+      sums.set(p, arr);
+    }
+  });
+  return [...sums.entries()]
+    .map(([path, per]) => {
+      let acc = 0;
+      const trail = per.map((b) => (acc += b));
+      return { path, delta: acc, now: acc, trail, rebuilt: true };
+    })
+    .filter((m) => m.delta > 0)
+    .sort((a, b) => b.delta - a.delta)
+    .slice(0, limit);
+}
+
+/**
+ * When a drive is full at the pace of its last 30 measured days: a least-squares line, kept only when it fits well
+ * (r² ≥ 0.6), rises, and reaches full within two years.
+ */
+export function fullBy(points: Point[], now: number): number | null {
+  const pts = points.filter((p) => !p.rebuilt && p.t >= now - 30 * DAY);
+  if (pts.length < 8) return null;
+  const n = pts.length;
+  const mx = pts.reduce((a, p) => a + p.t, 0) / n;
+  const my = pts.reduce((a, p) => a + p.used, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (const p of pts) {
+    sxy += (p.t - mx) * (p.used - my);
+    sxx += (p.t - mx) ** 2;
+    syy += (p.used - my) ** 2;
+  }
+  if (sxx === 0 || syy === 0) return null;
+  const slope = sxy / sxx;
+  const r2 = (sxy * sxy) / (sxx * syy);
+  if (slope <= 0 || r2 < 0.6) return null;
+  const end = pts[pts.length - 1]!;
+  const t = end.t + (end.total - end.used) / slope;
+  return t - now < 730 * DAY ? t : null;
+}
+
+/** Days of measured history: the span of the real samples. */
+export function measuredDays(h: DriveHistory): number {
+  const a = h.fill[0];
+  const b = h.fill[h.fill.length - 1];
+  return a && b && h.fill.length >= 2 ? (b.timeMs - a.timeMs) / DAY : 0;
+}

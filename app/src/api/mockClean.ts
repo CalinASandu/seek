@@ -15,12 +15,13 @@ import type {
   PrepareRequest,
   PutBackResult,
   Reason,
+  Recorded,
   ReviewItem,
   SeekApi,
   UninstallState,
   Why,
 } from "./types";
-import { fileName, folderOf, freeableOf, isProtectedPath } from "../lib/clean";
+import { fileName, folderOf, freeableOf, isProtectedPath, LEVEL_BARS } from "../lib/clean";
 
 /**
  * `default`: about 40 duplicate groups, leftovers at every level, about 30 apps.
@@ -96,7 +97,12 @@ const ENGINE_REASON: Record<Lock, string> = {
   sharedFolder: "Inside a folder Windows and other apps share, so Seek doesn't remove anything in it.",
   unreadable: "Seek can't read everything inside, so it won't remove it.",
 };
-const LAST_COPY = "This is the last copy, so it was left in place.";
+
+/**
+ * What a commit leaves in place besides locked and protected items: scripted by path, so the result
+ * list has something to show. Nothing here is decided from a row's level (the engine doesn't either).
+ */
+const STAYS: Record<string, string> = { "C:\\Users\\Calin\\AppData\\Roaming\\Code": ENGINE_REASON.claimed };
 
 // ---- duplicate groups --------------------------------------------------------------------------------------------
 
@@ -126,7 +132,8 @@ function suggestIndex(copies: { path: string; modified: number }[]): number {
 }
 
 function makeGroup(id: number, size: number, specs: CopySpec[], now: number): DupGroup {
-  const copies: DupCopy[] = specs.map((s) => ({
+  const copies: DupCopy[] = specs.map((s, i) => ({
+    id: i,
     path: s.path,
     deviceId: s.dev,
     size,
@@ -136,6 +143,7 @@ function makeGroup(id: number, size: number, specs: CopySpec[], now: number): Du
   }));
   copies[suggestIndex(copies)]!.suggestedKeep = true;
   return {
+    scan: 1,
     id,
     name: fileName(copies[0]!.path),
     size,
@@ -312,9 +320,12 @@ interface LeftDef {
   contents: string[];
 }
 
+let lastRowId = 0;
+
 function leftoverRow(d: LeftDef, now: number): LeftoverRow {
   const total = d.reasons.reduce((s, r) => s + r.points, 0);
   return {
+    id: ++lastRowId,
     path: `${d.parent}\\${d.name}`,
     parent: d.parent,
     size: Math.round(d.mb * MB),
@@ -357,6 +368,7 @@ const STALE_INDEX_LINE = "Seek's index for a drive it no longer knows";
 
 function staleRow(now: number): LeftoverRow {
   return {
+    id: ++lastRowId,
     path: "C:\\ProgramData\\Seek\\indexes\\5e1f0a52-7c3b-4d0e-9a41-0d3a2f7b9c66.seekidx",
     parent: "C:\\ProgramData\\Seek\\indexes",
     size: 48 * MB,
@@ -368,9 +380,13 @@ function staleRow(now: number): LeftoverRow {
   };
 }
 
+/** The order the backend lists them in: most likely left over first, the biggest first within a level. */
+const byLikelihood = (rows: LeftoverRow[]): LeftoverRow[] =>
+  rows.sort((a, b) => LEVEL_BARS[b.level] - LEVEL_BARS[a.level] || b.size - a.size);
+
 function buildLeftovers(scenario: CleanScenario, now: number): LeftoverRow[] {
   if (scenario === "empty") return [];
-  return [...LEFTOVER_DEFS.map((d) => leftoverRow(d, now)), staleRow(now)];
+  return byLikelihood([...LEFTOVER_DEFS.map((d) => leftoverRow(d, now)), staleRow(now)]);
 }
 
 /** What an app might leave behind once its own uninstaller is done. Nothing in here is what the uninstaller removes. */
@@ -389,6 +405,11 @@ function uninstallRows(app: AppRow, now: number): LeftoverRow[] {
 
 // ---- apps --------------------------------------------------------------------------------------------------------
 
+/** One app gets an icon, the rest keep their letter tile, as in the real list when no icon could be read. */
+const SAMPLE_ICON =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="#4c8bf5"/><circle cx="16" cy="16" r="6" fill="#fff"/></svg>');
+
 function buildApps(scenario: CleanScenario, now: number): AppRow[] {
   if (scenario === "empty") return [];
   const a = (
@@ -400,7 +421,7 @@ function buildApps(scenario: CleanScenario, now: number): AppRow[] {
   });
   const runtime = "Other apps may need this.";
   return [
-    a("app-chrome", "Google Chrome", "Google LLC", "130.0.6723.92", 640, 12, `${PF}\\Google\\Chrome`),
+    a("app-chrome", "Google Chrome", "Google LLC", "130.0.6723.92", 640, 12, `${PF}\\Google\\Chrome`, { icon: SAMPLE_ICON }),
     a("app-vscode", "Microsoft Visual Studio Code", "Microsoft Corporation", "1.95.1", 410, 30, `${LOCAL}\\Programs\\Microsoft VS Code`),
     a("app-spotify", "Spotify", "Spotify AB", "1.2.52", 360, 45, `${ROAM}\\Spotify`, { running: true, folderGuessed: true }),
     a("app-vlc", "VLC media player", "VideoLAN", "3.0.21", 170, 200, `${PF}\\VideoLAN\\VLC`),
@@ -544,13 +565,16 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
   const adminPath = (p: string) => /^c:\\program files/i.test(p);
   const allLeftRows = () => [...leftovers, ...[...uninstallLeft.values()].flat()];
 
+  /** What the backend does when a commit moved files: groups left with nothing to free go, the keep is picked again. */
   function dropMoved(paths: string[]) {
     const set = new Set(paths.map((p) => p.toLowerCase()));
     const next: DupGroup[] = [];
     for (const g of groups) {
-      const copies = g.copies.filter((c) => !set.has(c.path.toLowerCase()));
+      const copies = g.copies.filter((c) => !set.has(c.path.toLowerCase())).map((c) => ({ ...c, suggestedKeep: false }));
       const freeable = freeableOf(g.size, copies.map((c) => c.lock !== null));
-      if (freeable > 0) next.push({ ...g, copies, freeable });
+      if (freeable === 0) continue;
+      if (copies.length < g.copies.length) copies[suggestIndex(copies)]!.suggestedKeep = true;
+      next.push(copies.length < g.copies.length ? { ...g, copies, freeable } : g);
     }
     groups = next;
     scan.found = scan.found.flatMap((g) => groups.filter((x) => x.id === g.id));
@@ -605,9 +629,7 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
     },
     async cleanPrepare(req: PrepareRequest) {
       await delay();
-      const found = new Map<string, DupCopy>();
-      groups.forEach((g) => g.copies.forEach((c) => found.set(c.path.toLowerCase(), c)));
-      const rows = new Map(allLeftRows().map((r) => [r.path.toLowerCase(), r]));
+      const rows = new Map(allLeftRows().map((r) => [r.id, r]));
       const base = {
         modifiedMs: now,
         isDir: false,
@@ -619,18 +641,19 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       };
       if (req.kind === "duplicates") {
         const items: Omit<ReviewItem, "id">[] = [];
-        req.groups.forEach((copies, g) => {
-          for (const c of copies) {
-            const known = found.get(c.path.toLowerCase());
+        req.groups.forEach((pick, g) => {
+          const kept = groups.find((x) => x.id === pick.group && x.scan === req.scan);
+          for (const id of pick.copies) {
+            const known = kept?.copies.find((c) => c.id === id);
             if (!known) continue; // gone since the scan: left out, like the engine
             items.push({
               ...base,
-              path: c.path,
+              path: known.path,
               size: known.size,
               modifiedMs: known.modified,
               why: "duplicate",
-              lock: known.lock ?? (isProtected(c.path) ? "protected" : null),
-              needsAdmin: adminPath(c.path),
+              lock: known.lock ?? (isProtected(known.path) ? "protected" : null),
+              needsAdmin: adminPath(known.path),
               group: g,
             });
           }
@@ -639,26 +662,29 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       }
       if (req.kind === "stale") {
         return review(
-          req.files.map((p) => ({ ...base, path: p, size: 2 * MB, why: "staleData" as Why, lock: isProtected(p) ? ("protected" as Lock) : null, needsAdmin: true })),
+          req.ids.flatMap((id) => {
+            const p = rows.get(id)?.path;
+            return p === undefined ? [] : [{ ...base, path: p, size: 2 * MB, why: "staleData" as Why, lock: isProtected(p) ? ("protected" as Lock) : null, needsAdmin: true }];
+          }),
         );
       }
       return review(
-        req.folders.flatMap((f) => {
-          const row = rows.get(f.path.toLowerCase());
+        req.ids.flatMap((id) => {
+          const row = rows.get(id);
           if (!row) return [];
           return [
             {
               ...base,
-              path: f.path,
+              path: row.path,
               size: row.size,
               modifiedMs: row.modified,
               isDir: true,
               files: Math.max(1, row.contents.length * 40),
               why: req.why,
-              lock: isProtected(f.path) ? ("protected" as Lock) : null,
-              needsAdmin: row.needsAdmin || adminPath(f.path),
-              level: f.level,
-              reasons: f.reasons,
+              lock: isProtected(row.path) ? ("protected" as Lock) : null,
+              needsAdmin: row.needsAdmin || adminPath(row.path),
+              level: row.level,
+              reasons: row.reasons,
             },
           ];
         }),
@@ -671,32 +697,14 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       reviews.delete(token);
       // like the engine: one id that isn't in the review refuses the whole commit (and the token is spent)
       if (ids.some((id) => !rev.items.some((i) => i.id === id))) throw new Error("Some of these items were not part of the review.");
-      const chosen = [...new Set(ids)].sort((a, b) => a - b);
-      const chosenSet = new Set(chosen);
-      // rule 4: one copy of every group stays; if every local copy is chosen, the last of them is left
-      const lastOfGroup = new Map<number, number>();
-      const groupIds = new Set(rev.items.filter((i) => i.group !== null).map((i) => i.group!));
-      for (const g of groupIds) {
-        const all = rev.items.filter((i) => i.group === g);
-        const survives = all.some((i) => !chosenSet.has(i.id) || i.lock !== null);
-        if (!survives) lastOfGroup.set(g, Math.max(...all.filter((i) => chosenSet.has(i.id)).map((i) => i.id)));
-      }
       const out: ItemOutcome[] = [];
       const entries: HistoryEntry[] = [];
+      const recorded: Recorded[] = [];
       const movedPaths: string[] = [];
       let movedBytes = 0;
-      for (const id of chosen) {
+      for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
         const it = rev.items.find((i) => i.id === id)!;
-        const reason =
-          it.lock !== null
-            ? ENGINE_REASON[it.lock]
-            : isProtected(it.path)
-              ? ENGINE_REASON.protected
-              : it.group !== null && lastOfGroup.get(it.group) === id
-                ? LAST_COPY
-                : it.why === "leftover" && it.level === "probablyInUse"
-                  ? ENGINE_REASON.claimed
-                  : null;
+        const reason = it.lock !== null ? ENGINE_REASON[it.lock] : isProtected(it.path) ? ENGINE_REASON.protected : (STAYS[it.path] ?? null);
         const entryId = `h-${nextHistory++}`;
         if (reason) {
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "left", reason } });
@@ -705,13 +713,14 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
           const bin = binPathFor(it.path, id + nextHistory);
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "moved", binPath: bin } });
           entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: bin, leftReason: null, putBackMs: null, needsAdmin: it.needsAdmin });
+          recorded.push({ id: entryId, path: it.path, needsAdmin: it.needsAdmin });
           movedBytes += it.size;
           movedPaths.push(it.path);
         }
       }
       history = [...entries.reverse(), ...history];
       dropMoved(movedPaths);
-      return { items: out, movedBytes, stoppedEarly: null, historyError: null, historyNote: null };
+      return { items: out, movedBytes, stoppedEarly: null, recorded, historyError: null, historyNote: null };
     },
     async cleanHistory() {
       await delay();

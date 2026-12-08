@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,10 @@ use seek_clean::claims::{self, LiveClaims};
 use seek_clean::dupes::{self, ScanEvent, SizeBatch, SizeFile, MIN_DUPLICATE_BYTES};
 use seek_clean::elevated::{JobElevator, LaunchError, Launcher};
 use seek_clean::engine::Engine;
-use seek_clean::facts::{Elevator, FileFacts, RealFacts, ScanFacts};
+use seek_clean::facts::{FileFacts, RealFacts, ScanFacts};
 use seek_clean::history::{self, History, PutBackResult, ShellBin};
 use seek_clean::leftovers;
-use seek_clean::model::{AppRow, Candidate, CommitResult, DupGroup, Level, LeftoverRow, Outcome, Prepared, Reason, Why};
+use seek_clean::model::{AppRow, Candidate, CommitResult, DupCopy, DupGroup, Level, LeftoverRow, Outcome, Prepared, Reason, Why};
 use seek_clean::paths::canon;
 use seek_clean::remember::{self, Remembered};
 use seek_clean::protect::Places;
@@ -326,49 +326,44 @@ where
 
 // ---- turning a prepare request into candidates -------------------------------------------------
 
+/// The copies the window picked from one group, by id.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReqFile {
-    pub path: String,
-    pub device_id: String,
+pub struct DupPick {
+    pub group: u32,
+    pub copies: Vec<u32>,
 }
 
-/// A folder of a `Folders` request. Only its path counts: the confidence the sheet shows comes from
-/// the list Seek made (`Listing`), whatever level or reasons the request carries.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReqFolder {
-    pub path: String,
-}
-
-/// Same shapes as `PrepareRequest` in `app/src/api/types.ts`.
+/// Same shapes as `PrepareRequest` in `app/src/api/types.ts`. Everything is named by id and
+/// resolved against what the backend kept (the scan's groups, the lists it made): nothing about a
+/// path, a drive, a level or a reason is read from the request.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PrepareRequest {
-    Duplicates { groups: Vec<Vec<ReqFile>> },
-    /// `app_id` names the app whose uninstall left the folders (`Why::Uninstall` only).
+    Duplicates { scan: u64, groups: Vec<DupPick> },
+    /// `app_id` names the app whose uninstall left the rows (`Why::Uninstall` only).
     Folders {
         why: Why,
-        folders: Vec<ReqFolder>,
+        ids: Vec<u32>,
         #[serde(default)]
         app_id: Option<String>,
     },
-    Stale { files: Vec<String> },
+    Stale { ids: Vec<u32> },
 }
 
 /// Each group becomes one `Duplicates` of its local copies (locked ones included: they count as
 /// survivors). A file on a linked PC, or on a drive nobody knows, becomes `LinkedPc`, which the
 /// engine refuses and never counts as a surviving copy.
-pub fn candidates_from_request(groups: Vec<Vec<ReqFile>>, owners: &Owners) -> Vec<Candidate> {
+pub fn candidates_from_copies(groups: Vec<Vec<DupCopy>>, owners: &Owners) -> Vec<Candidate> {
     let mut out = Vec::new();
     for group in groups {
         let (mut copies, mut linked) = (Vec::new(), Vec::new());
-        for f in group {
-            let local = f.device_id.parse::<DeviceId>().ok().and_then(|id| owners.get(&id)).is_some_and(|o| o.local);
+        for c in group {
+            let local = c.device_id.parse::<DeviceId>().ok().and_then(|id| owners.get(&id)).is_some_and(|o| o.local);
             if local {
-                copies.push(PathBuf::from(f.path));
+                copies.push(PathBuf::from(c.path));
             } else {
-                linked.push(f.path);
+                linked.push(c.path);
             }
         }
         if !copies.is_empty() {
@@ -386,15 +381,10 @@ pub fn candidates_from_request(groups: Vec<Vec<ReqFile>>, owners: &Owners) -> Ve
 const STALE_REASON: &str = "No drive Seek knows about uses this file";
 const STALE_POINTS: i32 = 5;
 
-/// The index and journal file names the service can report as stale.
-fn looks_stale(path: &str) -> bool {
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    ext.eq_ignore_ascii_case("seekidx") || ext.eq_ignore_ascii_case("log")
-}
-
 pub fn stale_row(f: &StaleFile) -> LeftoverRow {
     let parent = Path::new(&f.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     LeftoverRow {
+        id: 0,
         path: f.path.clone(),
         parent,
         size: f.size,
@@ -472,111 +462,81 @@ impl leftovers::IndexFacts for ServiceIndex {
 fn scan_folders(core: &Core, link: Arc<ServiceLink>) -> Vec<LeftoverRow> {
     let claims = LiveClaims::new();
     let installed = claims::read_installed_names();
-    leftovers::scan(&core.places, &claims, &installed, &*core.facts, &ServiceIndex(link))
+    leftovers::scan(&core.places, &claims, &installed, &ServiceIndex(link))
 }
 
-/// What the last list showed for one row: the confidence Seek worked out, kept so the review sheet
-/// shows it and not what a request says.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ListedRow {
-    pub level: Level,
-    pub reasons: Vec<Reason>,
-}
+/// What the last list held: the candidate each row stands for (its kind, path, confidence and
+/// reasons), by the row's id.
+pub type Listing = HashMap<u32, Candidate>;
 
-/// The last list `clean_leftovers` (or an uninstall's "what's left") gave, by path in `canon` form
-/// (lowercased).
-pub type Listing = HashMap<String, ListedRow>;
+/// Row ids are never reused, so a window holding an older list can't name a row of a newer one.
+static NEXT_ROW: AtomicU32 = AtomicU32::new(1);
 
-pub fn listing_of(rows: &[LeftoverRow]) -> Listing {
-    rows.iter()
-        .map(|r| (canon(Path::new(&r.path)), ListedRow { level: r.level, reasons: r.reasons.clone() }))
+/// Gives each row its id and keeps what it stands for. `why` is `Leftover` or `Uninstall`. A path
+/// the service reports as stale is one of Seek's own files (`StaleFile`, a leftovers list only); what
+/// an uninstall left is a folder or a Start Menu shortcut (a `.lnk`). Anything else is a folder, and
+/// the engine refuses whatever is not one.
+pub fn listing_of(rows: &mut [LeftoverRow], why: Why, stale: &[StaleFile]) -> Listing {
+    rows.iter_mut()
+        .map(|r| {
+            r.id = NEXT_ROW.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(&r.path);
+            let (level, reasons) = (Some(r.level), r.reasons.clone());
+            let candidate = if why == Why::Leftover && stale.iter().any(|s| same_place(&s.path, &r.path)) {
+                Candidate::StaleFile { path }
+            } else if why == Why::Uninstall && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                Candidate::Shortcut { path, level, reasons }
+            } else {
+                Candidate::Folder { path, why, level, reasons }
+            };
+            (r.id, candidate)
+        })
         .collect()
-}
-
-/// Refuses a leftover or stale request for a path that was not in the last list. The window only
-/// asks for what it was shown; anything else is not a request Seek made.
-pub fn check_listed<'a>(paths: impl IntoIterator<Item = &'a str>, listed: &Listing) -> Result<(), String> {
-    match paths.into_iter().find(|p| !listed.contains_key(&canon(Path::new(p)))) {
-        None => Ok(()),
-        Some(p) => Err(format!("{p} isn't in the list of leftovers Seek last showed, so it can't be removed from here. Look again, then review it.")),
-    }
-}
-
-/// Refuses a folder request for a path the matching list did not show. Leftovers are checked against
-/// the last Leftovers list; an uninstall's against the last list given for that same app, so one
-/// app's list can't vouch for another's, and a request that names no app gets nothing.
-pub fn check_folder_request<'a>(
-    why: Why,
-    app_id: Option<&str>,
-    paths: impl IntoIterator<Item = &'a str>,
-    leftovers: &Listing,
-    uninstalls: &HashMap<String, Listing>,
-) -> Result<(), String> {
-    match why {
-        Why::Uninstall => {
-            let app_id = app_id.ok_or("Seek needs to know which app these leftovers came from. Look again, then review them.")?;
-            let listed = uninstalls
-                .get(app_id)
-                .ok_or("Seek hasn't listed what that app left behind. Look again, then review it.")?;
-            check_listed(paths, listed)
-        }
-        _ => check_listed(paths, leftovers),
-    }
 }
 
 fn same_place(a: &str, b: &str) -> bool {
     canon(Path::new(a)) == canon(Path::new(b))
 }
 
-/// Candidates for a request to remove leftover folders. A path the service reports as stale is
-/// one of Seek's own files (`StaleFile`); anything else is a folder, and the engine refuses
-/// whatever is not one. `why` is `Leftover` or `Uninstall`. What an uninstall left is a folder or a
-/// Start Menu shortcut (a `.lnk`); the engine refuses anything else of either kind, and none of it
-/// is one of Seek's own stale files.
-///
-/// The level and reasons of each come from `listing`, the list Seek itself last made, by path; the
-/// request's own are not read.
-pub fn folder_candidates(why: Why, folders: Vec<ReqFolder>, stale: &[StaleFile], listing: &Listing) -> Result<Vec<Candidate>, String> {
-    let shown = |path: &str| match listing.get(&canon(Path::new(path))) {
-        Some(row) => (Some(row.level), row.reasons.clone()),
-        None => (None, Vec::new()),
+const NOT_LISTED: &str = "Seek doesn't have that in the list it last showed, so it can't be removed from here. Look again, then review it.";
+
+/// The candidates of the rows a request names, as the list Seek made for them held them. Leftovers
+/// come from the last Leftovers list; an uninstall's from the last list given for that same app, so
+/// one app's list can't vouch for another's, and a request that names no app gets nothing. A row
+/// that is not in the list is refused.
+pub fn resolve_rows(
+    why: Why,
+    app_id: Option<&str>,
+    ids: &[u32],
+    leftovers: &Listing,
+    uninstalls: &HashMap<String, Listing>,
+) -> Result<Vec<Candidate>, String> {
+    let listing = match why {
+        Why::Uninstall => {
+            let app_id = app_id.ok_or("Seek needs to know which app these leftovers came from. Look again, then review them.")?;
+            uninstalls.get(app_id).ok_or("Seek hasn't listed what that app left behind. Look again, then review it.")?
+        }
+        Why::Leftover => leftovers,
+        _ => return Err("Seek can only remove folders from the Leftovers list this way.".to_string()),
     };
-    if why == Why::Uninstall {
-        return Ok(folders
-            .into_iter()
-            .map(|f| {
-                let (level, reasons) = shown(&f.path);
-                if Path::new(&f.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-                    Candidate::Shortcut { path: PathBuf::from(f.path), level, reasons }
-                } else {
-                    Candidate::Folder { path: PathBuf::from(f.path), why, level, reasons }
-                }
-            })
-            .collect());
-    }
-    if why != Why::Leftover {
-        return Err("Seek can only remove folders from the Leftovers list this way.".to_string());
-    }
-    Ok(folders
-        .into_iter()
-        .map(|f| {
-            if looks_stale(&f.path) && stale.iter().any(|s| same_place(&s.path, &f.path)) {
-                Candidate::StaleFile { path: PathBuf::from(f.path) }
-            } else {
-                let (level, reasons) = shown(&f.path);
-                Candidate::Folder { path: PathBuf::from(f.path), why, level, reasons }
-            }
-        })
-        .collect())
+    ids.iter().map(|id| listing.get(id).cloned().ok_or_else(|| NOT_LISTED.to_string())).collect()
 }
 
-/// Candidates for a request to remove Seek's own stale files: only what the service still calls
-/// stale. A file a drive has since taken over, or that is gone, is left out.
-pub fn stale_candidates(files: Vec<String>, stale: &[StaleFile]) -> Vec<Candidate> {
-    files
+/// Seek's own stale files are asked of the service again. One a drive has since taken over, or that
+/// is gone, stays in the review as a plain folder, which the engine locks (it is not one), so
+/// nothing drops out of the review unseen.
+pub fn still_stale(candidates: Vec<Candidate>, stale: &[StaleFile]) -> Vec<Candidate> {
+    candidates
         .into_iter()
-        .filter(|f| stale.iter().any(|s| same_place(&s.path, f)))
-        .map(|path| Candidate::StaleFile { path: PathBuf::from(path) })
+        .map(|c| match c {
+            Candidate::StaleFile { path } if !stale.iter().any(|s| same_place(&s.path, &path.to_string_lossy())) => Candidate::Folder {
+                path,
+                why: Why::Leftover,
+                level: Some(seek_clean::confidence::level(STALE_POINTS)),
+                reasons: vec![Reason { text: STALE_REASON.to_string(), points: STALE_POINTS }],
+            },
+            c => c,
+        })
         .collect()
 }
 
@@ -729,24 +689,21 @@ impl Shared {
                 return;
             }
             match e {
-                ScanEvent::Group(g) => {
+                ScanEvent::Group(mut g) => {
+                    g.scan = gen;
                     let m = json!({ "type": "group", "group": g });
                     i.found.push(g);
-                    Some(m)
+                    m
                 }
                 ScanEvent::Progress { checked_bytes, total_bytes, current } => {
                     i.checked = checked_bytes;
                     i.total = total_bytes;
                     i.current = current.clone();
-                    Some(json!({ "type": "progress", "checkedBytes": checked_bytes, "totalBytes": total_bytes, "current": current }))
+                    json!({ "type": "progress", "checkedBytes": checked_bytes, "totalBytes": total_bytes, "current": current })
                 }
-                // `finish` sends the one `done`, after the notes for the other PCs are ready.
-                ScanEvent::Done => None,
             }
         };
-        if let Some(m) = message {
-            emit(m);
-        }
+        emit(message);
     }
 
     /// Ends the scan: not running, other-PC notes worked out, `done` sent. Safe to call again, and
@@ -765,6 +722,23 @@ impl Shared {
             i.other_pcs = other_pc_matches(&linked, &i.found);
         }
         emit(json!({ "type": "done" }));
+    }
+
+    /// The copies a request names, from the groups this scan kept. A request for an older scan, a
+    /// group that is gone or a copy that is not in its group is refused.
+    pub fn resolve(&self, scan: u64, picks: &[DupPick]) -> Result<Vec<Vec<DupCopy>>, String> {
+        const GONE: &str = "Those duplicates are no longer in the scan's results, so they can't be reviewed from here. Scan again.";
+        let i = self.lock();
+        if i.generation != scan {
+            return Err(GONE.to_string());
+        }
+        picks
+            .iter()
+            .map(|p| {
+                let g = i.found.iter().find(|g| g.id == p.group).ok_or(GONE)?;
+                p.copies.iter().map(|id| g.copies.iter().find(|c| c.id == *id).cloned().ok_or_else(|| GONE.to_string())).collect()
+            })
+            .collect()
     }
 
     /// Forgets the results. Not while a scan runs. True if there was anything to forget.
@@ -824,7 +798,6 @@ pub fn run_guarded(shared: &Shared, gen: u64, emit: &Emit, body: impl FnOnce() +
 pub struct Core {
     pub engine: Engine,
     pub places: Places,
-    pub facts: Arc<dyn FileFacts>,
     /// The engine's claims, kept so a listing can make them read again.
     pub claims: Option<Arc<LiveClaims>>,
 }
@@ -835,20 +808,11 @@ impl Core {
         let claims = Arc::new(LiveClaims::new());
         // Program Files leftovers and Seek's stale data go through one UAC prompt per commit.
         // Every commit is written to Recently removed. Only this engine has a history; the elevated process reports to it.
-        let engine = Engine::new(places.clone(), Arc::new(ShellRecycler), Some(Arc::new(UacElevator)), facts.clone(), claims.clone())
+        // `ShellLaunch` asks Windows for admin, once, to run `seek-app.exe --clean-elevated <pipe name>`.
+        let elevator = JobElevator { launcher: Arc::new(ShellLaunch) };
+        let engine = Engine::new(places.clone(), Arc::new(ShellRecycler), Some(Arc::new(elevator)), facts, claims.clone())
             .with_history(Arc::new(History::open_default()));
-        Core { engine, places, facts, claims: Some(claims) }
-    }
-}
-
-/// Asks Windows for admin, once, to run `seek-app.exe --clean-elevated <pipe name>`. Built only in
-/// `Core::real`. Everything else about the admin step (the pipe, matching the answers) is
-/// `seek_clean::elevated`.
-pub struct UacElevator;
-
-impl Elevator for UacElevator {
-    fn run(&self, items: &[seek_clean::model::JobItem]) -> Result<seek_clean::facts::AdminAnswer, String> {
-        JobElevator { launcher: Arc::new(ShellLaunch) }.run(items)
+        Core { engine, places, claims: Some(claims) }
     }
 }
 
@@ -862,82 +826,33 @@ pub fn set_main_hwnd(hwnd: isize) {
 /// `ShellExecuteExW` with the `runas` verb, then waits for the elevated copy to exit.
 struct ShellLaunch;
 
-/// Closes the process handle once, whatever way out.
-struct ProcessHandle(windows_sys::Win32::Foundation::HANDLE);
-
-impl Drop for ProcessHandle {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from ShellExecuteExW with SEE_MASK_NOCLOSEPROCESS and is closed only here.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
-    }
-}
-
-/// COM on the launching thread, as ShellExecute asks; balanced on every path.
-struct ComApartment(bool);
-
-impl ComApartment {
-    fn enter() -> ComApartment {
-        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        // SAFETY: balanced by the CoUninitialize in Drop, on this same thread, only if this succeeded.
-        ComApartment(unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: the CoInitializeEx in `enter` succeeded on this thread.
-            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 impl Launcher for ShellLaunch {
     fn launch_and_wait(&self, pipe_name: &str, started: &dyn Fn(u32)) -> Result<u32, LaunchError> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject, INFINITE};
-        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        use seek_clean::apps::{Exec, ExecError};
 
-        let _com = ComApartment::enter();
-        let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
         let exe = std::env::current_exe().map_err(|e| LaunchError::Failed(e.to_string()))?;
-        let file = wide(exe.as_os_str());
-        let verb = wide(std::ffi::OsStr::new("runas"));
-        let params = wide(std::ffi::OsStr::new(&format!("--clean-elevated \"{pipe_name}\"")));
-        // SAFETY: an all-zero SHELLEXECUTEINFOW is valid (null pointers, zero flags); fields are set below.
-        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-        info.hwnd = MAIN_HWND.load(Ordering::Relaxed) as _;
-        info.lpVerb = verb.as_ptr();
-        info.lpFile = file.as_ptr();
-        info.lpParameters = params.as_ptr();
-        info.nShow = SW_HIDE;
-        // SAFETY: `info` and the strings it points to outlive the call.
-        if unsafe { ShellExecuteExW(&mut info) } == 0 {
-            // SAFETY: reads the calling thread's last error, straight after the failed call.
-            let err = unsafe { GetLastError() };
-            return Err(if err == ERROR_CANCELLED { LaunchError::Declined } else { LaunchError::Failed(std::io::Error::from_raw_os_error(err as i32).to_string()) });
-        }
-        if info.hProcess.is_null() {
-            return Err(LaunchError::Failed("Windows did not give a process to wait for".into()));
-        }
-        let process = ProcessHandle(info.hProcess);
+        let params = format!("--clean-elevated \"{pipe_name}\"");
+        let exec = Exec {
+            program: &exe.to_string_lossy(),
+            args: &params,
+            dir: None,
+            admin: true,
+            visible: false,
+            owner: MAIN_HWND.load(Ordering::Relaxed),
+        };
+        let process = exec
+            .run()
+            .map_err(|e| match e {
+                ExecError::Declined => LaunchError::Declined,
+                ExecError::ElevationRequired => LaunchError::Failed("elevation required".into()),
+                ExecError::Failed(m) => LaunchError::Failed(m),
+            })?
+            .ok_or_else(|| LaunchError::Failed("Windows did not give a process to wait for".into()))?;
         // The pipe serves this process and no other.
-        // SAFETY: a valid process handle owned by the guard.
-        started(unsafe { GetProcessId(process.0) });
-        // No timeout: the prompt can stay open as long as the user likes.
-        // SAFETY: a valid process handle owned by the guard.
-        unsafe { WaitForSingleObject(process.0, INFINITE) };
-        let mut code = 0u32;
-        // SAFETY: a valid process handle and out pointer.
-        if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
-            // It ran, and it may have moved things: an unknown code is read as "something went wrong".
-            return Ok(u32::MAX);
-        }
-        Ok(code)
+        started(process.id());
+        // No timeout: the prompt can stay open as long as the user likes. An unknown exit code is
+        // read as "something went wrong": it ran, and it may have moved things.
+        Ok(process.wait_for_exit().unwrap_or(u32::MAX))
     }
 }
 
@@ -1167,16 +1082,18 @@ async fn scan_job(
                 // What earlier scans read, for this scan only, then written back and let go.
                 let path = remember::default_path();
                 let mut memory = Remembered::load(&path);
-                let complete =
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     dupes::scan(batches, &core.places, &protected, &ScanFacts::default(), &downloads_like(), &mut memory, &fast, &cancel, |e| {
                         sh.on_event(gen, e, &*emit)
-                    });
+                    })
+                }));
+                // What was read is remembered even when the scan panicked.
                 if let Err(e) = memory.save(&path) {
                     tracing::warn!("couldn't remember what the scan read: {e}");
                 }
-                if !complete {
-                    tracing::error!("the duplicate scan stopped on a panic of its own");
-                    sh.add_notice(gen, SCAN_STOPPED, &*emit);
+                // `run_guarded` reports the panic and sends the one `done`.
+                if let Err(payload) = outcome {
+                    std::panic::resume_unwind(payload);
                 }
             }),
         );
@@ -1256,8 +1173,9 @@ pub async fn clean_leftovers(clean: Clean<'_>, link: State<'_, Arc<ServiceLink>>
     let walk = tauri::async_runtime::spawn_blocking(move || scan_folders(&core, own_link));
     let stale = fetch_stale(&link).await;
     let folders = walk.await.map_err(|e| format!("Looking for leftovers stopped unexpectedly: {e}"))?;
-    let rows = merge_leftovers(folders, stale);
-    *clean.listed.lock().unwrap_or_else(|e| e.into_inner()) = listing_of(&rows);
+    let known = stale.clone().unwrap_or_default();
+    let mut rows = merge_leftovers(folders, stale);
+    *clean.listed.lock().unwrap_or_else(|e| e.into_inner()) = listing_of(&mut rows, Why::Leftover, &known);
     Ok(rows)
 }
 
@@ -1275,34 +1193,31 @@ pub async fn clean_prepare(clean: Clean<'_>, link: State<'_, Arc<ServiceLink>>, 
     let core = clean.core()?;
     let protected = settings::protected_paths_strict()?;
     let candidates = match req {
-        PrepareRequest::Duplicates { groups } => {
+        PrepareRequest::Duplicates { scan, groups } => {
+            let copies = clean.shared.resolve(scan, &groups)?;
             // Which copies are on this PC is asked of the service now, not remembered from the scan.
             let ctx = fetch_context(&link).await?;
             let owners = owners_of(&ctx.devices, ctx.this_host, &ctx.pc_names);
-            candidates_from_request(groups, &owners)
+            candidates_from_copies(copies, &owners)
         }
-        PrepareRequest::Folders { why, folders, app_id } => {
-            // One snapshot of the lists, under both locks: the check and the confidence lookup below
-            // use the same list, so a path that passed the check always has its row (a new listing
-            // arriving in between changes nothing here). The confidence shown comes from this list,
-            // not from the request.
-            let listing = {
-                let leftovers = clean.listed.lock().unwrap_or_else(|e| e.into_inner());
-                let uninstalls = clean.uninstall_listed.lock().unwrap_or_else(|e| e.into_inner());
-                check_folder_request(why, app_id.as_deref(), folders.iter().map(|f| f.path.as_str()), &leftovers, &uninstalls)?;
-                match (why, app_id.as_deref()) {
-                    (Why::Uninstall, Some(app)) => uninstalls.get(app).cloned().unwrap_or_default(),
-                    _ => leftovers.clone(),
-                }
-            };
-            // Which files are stale is also asked now. Only a leftovers request that names one needs the answer.
-            let stale = if why == Why::Leftover && folders.iter().any(|f| looks_stale(&f.path)) { fetch_stale(&link).await? } else { Vec::new() };
-            folder_candidates(why, folders, &stale, &listing)?
+        PrepareRequest::Folders { why, ids, app_id } => {
+            let leftovers = clean.listed.lock().unwrap_or_else(|e| e.into_inner());
+            let uninstalls = clean.uninstall_listed.lock().unwrap_or_else(|e| e.into_inner());
+            resolve_rows(why, app_id.as_deref(), &ids, &leftovers, &uninstalls)?
         }
-        PrepareRequest::Stale { files } => {
-            check_listed(files.iter().map(String::as_str), &clean.listed.lock().unwrap_or_else(|e| e.into_inner()))?;
-            stale_candidates(files, &fetch_stale(&link).await?)
+        PrepareRequest::Stale { ids } => {
+            let found = resolve_rows(Why::Leftover, None, &ids, &clean.listed.lock().unwrap_or_else(|e| e.into_inner()), &HashMap::new())?;
+            if !found.iter().all(|c| matches!(c, Candidate::StaleFile { .. })) {
+                return Err("Those aren't Seek's own stale files.".to_string());
+            }
+            found
         }
+    };
+    // Which files are stale is asked again now, only when the request holds one.
+    let candidates = if candidates.iter().any(|c| matches!(c, Candidate::StaleFile { .. })) {
+        still_stale(candidates, &fetch_stale(&link).await?)
+    } else {
+        candidates
     };
     tauri::async_runtime::spawn_blocking(move || core.engine.prepare(candidates, &protected))
         .await
@@ -1371,7 +1286,7 @@ pub async fn uninstall_leftovers(clean: Clean<'_>, link: State<'_, Arc<ServiceLi
     let state: Arc<CleanState> = (*clean).clone();
     let own_link: Arc<ServiceLink> = (*link).clone();
     let id = app_id.clone();
-    let rows = tauri::async_runtime::spawn_blocking(move || {
+    let mut rows = tauri::async_runtime::spawn_blocking(move || {
         // Refused while Windows still lists the app: nothing is "left" of something still installed.
         let app = state.uninstalls.leftovers_for(&id)?;
         // The engine's own claims are read afresh too, so the review that follows agrees with this list.
@@ -1384,7 +1299,7 @@ pub async fn uninstall_leftovers(clean: Clean<'_>, link: State<'_, Arc<ServiceLi
     })
     .await
     .map_err(|e| format!("Looking for what was left behind stopped unexpectedly: {e}"))??;
-    clean.uninstall_listed.lock().unwrap_or_else(|e| e.into_inner()).insert(app_id, listing_of(&rows));
+    clean.uninstall_listed.lock().unwrap_or_else(|e| e.into_inner()).insert(app_id, listing_of(&mut rows, Why::Uninstall, &[]));
     Ok(rows)
 }
 

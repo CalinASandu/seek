@@ -306,72 +306,71 @@ mod tests;
 // ---- the real launch ------------------------------------------------------------------------------------
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, HANDLE};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, HWND};
+use windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE;
+
+use crate::paths::{Com, OwnedHandle};
+use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-/// A process handle that is closed exactly once, when this is dropped.
-struct OwnedProcess(HANDLE);
+/// A started process. Dropping it closes the handle.
+pub struct Process(OwnedHandle);
 
-// SAFETY: a process handle is just a number the kernel keeps for this process; any thread may
-// wait on it or close it.
-unsafe impl Send for OwnedProcess {}
+impl Process {
+    pub fn id(&self) -> u32 {
+        // SAFETY: the handle is live until `self` is dropped.
+        unsafe { GetProcessId(self.0 .0) }
+    }
 
-impl Drop for OwnedProcess {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: ShellExecuteExW gave us this handle (SEE_MASK_NOCLOSEPROCESS) and this is
-            // the only place that closes it.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
+    /// Blocks until the process has ended, with no timeout. Its exit code, or `None` if unreadable.
+    pub fn wait_for_exit(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: the handle is live until `self` is dropped; `code` is a valid out pointer.
+        unsafe {
+            WaitForSingleObject(self.0 .0, INFINITE);
+            GetExitCodeProcess(self.0 .0, &mut code).ok()?;
         }
+        Some(code)
     }
 }
 
-/// A started uninstaller. Dropping it closes the process handle.
-pub struct UninstallHandle {
-    /// `None` when Windows started the program without giving a process (the registry entry then
-    /// decides alone).
-    process: Option<OwnedProcess>,
-}
+/// A started uninstaller. `None` when Windows started the program without giving a process (the
+/// registry entry then decides alone).
+pub struct UninstallHandle(Option<Process>);
 
 impl UninstallHandle {
     /// Blocks until the process has ended.
-    pub fn wait_for_exit(mut self) {
-        if let Some(p) = self.process.take() {
-            // SAFETY: `p` holds a live process handle until it is dropped below.
-            unsafe {
-                WaitForSingleObject(p.0, INFINITE);
-            }
+    pub fn wait_for_exit(self) {
+        if let Some(p) = self.0 {
+            p.wait_for_exit();
         }
     }
 }
 
-/// Starts the uninstaller visibly, with its process handle kept so it can be waited for. If
-/// Windows says elevation is required, once more with the `runas` verb. Never called by a test.
-pub fn run_uninstaller(cmd: &UninstallCommand) -> Result<UninstallHandle, String> {
-    let windows_dir = crate::protect::windows_dir().ok_or("Seek can't find the Windows folder.")?;
-    let req = launch_request(cmd, &windows_dir)?;
-    // ShellExecuteExW wants a COM apartment on its thread.
-    std::thread::spawn(move || {
-        // SAFETY: balanced with CoUninitialize below, on this same thread.
-        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
-        let started = execute(&req, None).or_else(|e| if e.is_elevation_required() { execute(&req, Some("runas")) } else { Err(e) });
-        if com {
-            // SAFETY: the CoInitializeEx above succeeded.
-            unsafe { CoUninitialize() };
-        }
-        started.map_err(|e| e.text())
-    })
-    .join()
-    .map_err(|_| "Seek couldn't start the uninstaller.".to_string())?
+/// Why `ShellExecuteExW` refused.
+pub enum ExecError {
+    /// The user said no at the UAC prompt.
+    Declined,
+    ElevationRequired,
+    Failed(String),
 }
 
-/// What `ShellExecuteExW` is asked for: keep the process handle, show no Windows error box (Seek
-/// says what went wrong itself), and don't return before the start has been dealt with.
+/// One `ShellExecuteExW` call: keep the process handle, show no Windows error box (Seek says what
+/// went wrong itself), and don't return before the start has been dealt with.
+pub struct Exec<'a> {
+    pub program: &'a str,
+    pub args: &'a str,
+    /// The folder to start in; `None` for the program's own folder, or none for a bare name.
+    pub dir: Option<&'a str>,
+    /// Ask for administrator rights (the `runas` verb).
+    pub admin: bool,
+    /// A normal window, or none at all.
+    pub visible: bool,
+    /// The window a UAC prompt opens in front of (0: none).
+    pub owner: isize,
+}
+
 pub const LAUNCH_MASK: u32 = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
 
 /// The folder the program is in, which is where it is started: uninstallers look for their own files
@@ -381,38 +380,54 @@ pub fn launch_dir(program: &str) -> Option<String> {
     (!parent.is_empty()).then(|| parent.to_string())
 }
 
-struct ExecError(windows::core::Error);
-
-impl ExecError {
-    fn is_elevation_required(&self) -> bool {
-        self.0.code() == ERROR_ELEVATION_REQUIRED.to_hresult()
-    }
-
-    fn text(&self) -> String {
-        if self.0.code() == ERROR_CANCELLED.to_hresult() {
-            return NO_PERMISSION.to_string();
-        }
-        format!("Windows couldn't start the uninstaller ({}).", self.0.message().trim())
+impl Exec<'_> {
+    /// Runs it on this thread, in a COM apartment as ShellExecute asks (a failed apartment is not
+    /// fatal; the launch is still tried without one). `Ok(None)`: started, but Windows gave no process.
+    pub fn run(&self) -> Result<Option<Process>, ExecError> {
+        let _com = Com::enter(COINIT_DISABLE_OLE1DDE).ok();
+        let file = HSTRING::from(self.program);
+        let args = HSTRING::from(self.args);
+        let verb = HSTRING::from("runas");
+        let dir = self.dir.map(HSTRING::from);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: LAUNCH_MASK,
+            hwnd: HWND(self.owner as *mut _),
+            lpVerb: if self.admin { PCWSTR(verb.as_ptr()) } else { PCWSTR::null() },
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: if self.args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) },
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: if self.visible { SW_SHOWNORMAL.0 } else { SW_HIDE.0 },
+            ..Default::default()
+        };
+        // SAFETY: `info` is fully set up and the strings it points to outlive the call.
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| match e.code() {
+            c if c == ERROR_CANCELLED.to_hresult() => ExecError::Declined,
+            c if c == ERROR_ELEVATION_REQUIRED.to_hresult() => ExecError::ElevationRequired,
+            _ => ExecError::Failed(e.message().trim().to_string()),
+        })?;
+        Ok((!info.hProcess.is_invalid()).then(|| Process(OwnedHandle(info.hProcess))))
     }
 }
 
-fn execute(req: &LaunchRequest, verb: Option<&str>) -> Result<UninstallHandle, ExecError> {
-    let file = HSTRING::from(req.program.as_str());
-    let args = HSTRING::from(req.args.as_str());
-    let verb = verb.map(HSTRING::from);
-    let dir = launch_dir(&req.program).map(|d| HSTRING::from(d.as_str()));
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: LAUNCH_MASK,
-        lpVerb: verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: if req.args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) },
-        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` is fully set up and the strings it points to outlive the call.
-    unsafe { ShellExecuteExW(&mut info) }.map_err(ExecError)?;
-    let process = (!info.hProcess.is_invalid()).then(|| OwnedProcess(info.hProcess));
-    Ok(UninstallHandle { process })
+/// Starts the uninstaller visibly, with its process handle kept so it can be waited for. If
+/// Windows says elevation is required, once more with the `runas` verb. Never called by a test.
+pub fn run_uninstaller(cmd: &UninstallCommand) -> Result<UninstallHandle, String> {
+    let windows_dir = crate::protect::windows_dir().ok_or("Seek can't find the Windows folder.")?;
+    let req = launch_request(cmd, &windows_dir)?;
+    // A thread of its own, so the apartment it enters is not the caller's.
+    std::thread::spawn(move || {
+        let dir = launch_dir(&req.program);
+        let exec = Exec { program: &req.program, args: &req.args, dir: dir.as_deref(), admin: false, visible: true, owner: 0 };
+        exec.run()
+            .or_else(|e| if matches!(e, ExecError::ElevationRequired) { Exec { admin: true, ..exec }.run() } else { Err(e) })
+            .map(UninstallHandle)
+            .map_err(|e| match e {
+                ExecError::Declined => NO_PERMISSION.to_string(),
+                ExecError::ElevationRequired => "Windows couldn't start the uninstaller (it needs administrator rights).".to_string(),
+                ExecError::Failed(m) => format!("Windows couldn't start the uninstaller ({m})."),
+            })
+    })
+    .join()
+    .map_err(|_| "Seek couldn't start the uninstaller.".to_string())?
 }

@@ -10,7 +10,8 @@ import { ResultsTable } from "./components/ResultsTable";
 import { SearchBar } from "./components/SearchBar";
 import { ServiceSetup } from "./components/ServiceSetup";
 import { SettingsPanel } from "./components/SettingsPanel";
-import { CleanView } from "./components/clean/CleanView";
+import { CleanView, type CleanTab } from "./components/clean/CleanView";
+import { OverviewView } from "./components/overview/OverviewView";
 import { SpaceView, type Tab } from "./components/space/SpaceView";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
@@ -30,12 +31,13 @@ const COLLAPSE_KEY = "seek.sidebarCollapsed";
 const VIEW_KEY = "seek.view";
 const NO_SEGS: string[] = [];
 
+/** Seek opens on the Overview; a reload of the same window keeps the view it was on (session storage). */
 function readView(): View {
   try {
-    const v = localStorage.getItem(VIEW_KEY);
-    return v === "space" || v === "clean" ? v : "search";
+    const v = sessionStorage.getItem(VIEW_KEY);
+    return v === "search" || v === "space" || v === "clean" ? v : "overview";
   } catch {
-    return "search";
+    return "overview";
   }
 }
 
@@ -99,6 +101,12 @@ function Shell() {
     () => devices.filter((d) => !remotePc.has(d.id) && d.state !== "offline").map((d) => d.id),
     [devices, remotePc],
   );
+  // The Overview keeps history for this PC's own drives: not other PCs' copies, not network shares.
+  const historyDrives = useMemo(
+    () => devices.filter((d) => !remotePc.has(d.id) && d.kind !== "network" && d.totalBytes > 0),
+    [devices, remotePc],
+  );
+  const [cleanTab, setCleanTab] = useState<{ tab: CleanTab } | undefined>(undefined);
   const [cleanOpened, setCleanOpened] = useState(view === "clean");
   useEffect(() => {
     if (view === "clean") setCleanOpened(true);
@@ -142,7 +150,7 @@ function Shell() {
     backToSpace.current = false;
     setViewState(v);
     try {
-      localStorage.setItem(VIEW_KEY, v);
+      sessionStorage.setItem(VIEW_KEY, v);
     } catch {
       /* ignore */
     }
@@ -167,6 +175,7 @@ function Shell() {
       f5: search.refresh,
       "ctrl+shift+s": () => (document.querySelector('[role="dialog"]') ? false : setView(view === "space" ? "search" : "space")),
       "ctrl+shift+d": () => (document.querySelector('[role="dialog"]') ? false : setView(view === "clean" ? "search" : "clean")),
+      "ctrl+shift+o": () => (document.querySelector('[role="dialog"]') ? false : setView("overview")),
       "alt+arrowleft": goBack,
       "alt+arrowright": goForward,
     };
@@ -259,9 +268,26 @@ function Shell() {
           onProtect={protectPath}
           onUnprotect={unprotectPath}
           notify={notify}
+          openTab={cleanTab}
         />
       )}
-      {view === "clean" ? null : view === "space" ? (
+      {view === "clean" ? null : view === "overview" ? (
+        <main className="main">
+          <OverviewView
+            drives={historyDrives}
+            onOpenFolder={(device, path) => {
+              const mount = devices.find((d) => d.id === device)?.lastMountPoint ?? "";
+              const rest = path.toLowerCase().startsWith(mount.toLowerCase()) ? path.slice(mount.length) : path;
+              nav.go(device, rest.split("\\").filter(Boolean));
+              setView("space");
+            }}
+            onOpenClean={(tab) => {
+              setCleanTab({ tab });
+              setView("clean");
+            }}
+          />
+        </main>
+      ) : view === "space" ? (
         <main className="main">
           {spaceDrive ? (
             <SpaceView

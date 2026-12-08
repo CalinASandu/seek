@@ -36,6 +36,8 @@ fn a_commit_records_one_entry_per_item_moved_or_left() {
     assert!(stayed.left_reason.as_deref().unwrap().contains("Recycle Bin"));
     assert_ne!(moved.id, stayed.id);
     assert!(moved.time_ms > 0 && moved.put_back_ms.is_none());
+    // The result names the moved entry (not the one left in place), so Put back needs no search.
+    assert_eq!(r.recorded, vec![Recorded { id: moved.id.clone(), path: a.to_string_lossy().into_owned(), needs_admin: false }]);
 }
 
 #[test]
@@ -74,7 +76,7 @@ struct Peeking {
 }
 
 impl Elevator for Peeking {
-    fn run(&self, items: &[JobItem]) -> Result<crate::facts::AdminAnswer, String> {
+    fn run(&self, items: &[ReviewItem]) -> Result<crate::facts::AdminAnswer, String> {
         *self.seen.lock().unwrap() = Some(self.history.list().len());
         let answered = items
             .iter()
@@ -159,7 +161,7 @@ struct Spoiling {
 }
 
 impl Elevator for Spoiling {
-    fn run(&self, items: &[JobItem]) -> Result<crate::facts::AdminAnswer, String> {
+    fn run(&self, items: &[ReviewItem]) -> Result<crate::facts::AdminAnswer, String> {
         std::fs::write(&self.file, br#"{"version":2,"entries":[]}"#).unwrap();
         let answered = items
             .iter()

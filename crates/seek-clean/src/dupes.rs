@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
@@ -33,7 +33,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::facts::{drive_can_recycle, is_cloud, FileFacts, ATTR_DIRECTORY, ATTR_REPARSE};
 use crate::model::{DupCopy, DupGroup, Lock, Why};
-use crate::paths::{canon, is_inside};
+use crate::paths::{canon, drive_letter, in_system_store, is_inside, OwnedHandle};
 use crate::protect::{lock_for, Places};
 use crate::remember::{Known, Remembered};
 
@@ -75,11 +75,11 @@ pub struct SizeBatch {
 pub enum ScanEvent {
     Group(DupGroup),
     Progress { checked_bytes: u64, total_bytes: u64, current: Option<String> },
-    Done,
 }
 
 /// Confirms true copies among files that share a size. Batches run one at a time, largest first,
-/// and each group is sent as soon as it is confirmed. `Done` is always sent, exactly once, last.
+/// and each group is sent as soon as it is confirmed. The scan is over when this returns; whoever
+/// calls it owns the final state, a panic included (it is not caught here).
 ///
 /// Reading is one long-lived worker per physical drive, each with one reused 1 MB buffer, in
 /// background I/O mode and never more than one file at a time on a drive. While `fast` is set,
@@ -89,9 +89,6 @@ pub enum ScanEvent {
 /// Every file hashed in full is added to it. The workers stop when
 /// this returns; nothing is kept afterwards. Cancel is checked between files and between buffer
 /// reads; groups already sent stay valid.
-///
-/// Returns false when the scan stopped on a panic of its own (`Done` is still sent): what it
-/// found is then not the whole answer. Cancel is not a failure.
 ///
 /// Only local files are handed in. Names, sizes and times come from the disk (`facts`), never
 /// from the caller.
@@ -106,7 +103,7 @@ pub fn scan(
     fast: &AtomicBool,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(ScanEvent) + Send,
-) -> bool {
+) {
     let mut meter = Meter::new(&mut on_event);
     let ctx = Ctx {
         places,
@@ -117,24 +114,9 @@ pub fn scan(
         fast,
         cancel,
     };
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run(input, &ctx, &mut meter);
-        if !cancel.load(Ordering::Relaxed) {
-            meter.flush();
-        }
-    }));
-    match outcome {
-        Ok(()) => {
-            meter.send(ScanEvent::Done);
-            true
-        }
-        // The receiver itself panicked: stop, without calling it again.
-        Err(payload) if meter.in_callback => resume_unwind(payload),
-        // Anything else (the disk facts, preparing): the caller still gets its `Done`.
-        Err(_) => {
-            meter.send(ScanEvent::Done);
-            false
-        }
+    run(input, &ctx, &mut meter);
+    if !cancel.load(Ordering::Relaxed) {
+        meter.flush();
     }
 }
 
@@ -157,7 +139,7 @@ pub fn without_copies(group: &DupGroup, removed: impl Fn(&str) -> bool, download
     for (i, c) in copies.iter_mut().enumerate() {
         c.suggested_keep = i == keep;
     }
-    Some(DupGroup { id: group.id, name, size: group.size, copies, freeable })
+    Some(DupGroup { scan: group.scan, id: group.id, name, size: group.size, copies, freeable })
 }
 
 /// Which copy to suggest keeping: one that stays anyway (a locked one) is the best, so the
@@ -263,13 +245,6 @@ fn in_downloads_like(canon_path: &str, entries: &[String]) -> bool {
     })
 }
 
-/// A folder the recycle bin or the system keeps for itself, on any drive, in any case.
-fn in_system_store(canon_path: &str) -> bool {
-    canon_path
-        .split('\\')
-        .any(|s| s == "$recycle.bin" || s == "system volume information")
-}
-
 /// The physical disk a drive letter sits on, so that two letters on one disk share a worker.
 /// A drive whose number can't be read falls back to its own volume. Only a disk that says it
 /// doesn't seek (an SSD) gets more than one reader.
@@ -289,7 +264,7 @@ fn physical_drive(letter: char) -> Drive {
             None,
         )
     };
-    let Ok(handle) = handle else {
+    let Ok(handle) = handle.map(OwnedHandle) else {
         return fallback();
     };
     let mut number = STORAGE_DEVICE_NUMBER::default();
@@ -297,7 +272,7 @@ fn physical_drive(letter: char) -> Drive {
     // SAFETY: `handle` is valid; the out buffer is `number`, sized exactly.
     let asked = unsafe {
         DeviceIoControl(
-            handle,
+            handle.0,
             IOCTL_STORAGE_GET_DEVICE_NUMBER,
             None,
             0,
@@ -307,11 +282,7 @@ fn physical_drive(letter: char) -> Drive {
             None,
         )
     };
-    let readers = if seeks_slowly(handle) == Some(false) { FAST_READERS } else { 1 };
-    // SAFETY: closing the handle opened above, once.
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
+    let readers = if seeks_slowly(handle.0) == Some(false) { FAST_READERS } else { 1 };
     match asked {
         Ok(()) => Drive { key: format!("disk:{}:{}", number.DeviceType, number.DeviceNumber), readers, cleanable },
         Err(_) => Drive { readers, ..fallback() },
@@ -341,9 +312,7 @@ fn seeks_slowly(volume: HANDLE) -> Option<bool> {
 }
 
 fn drive_of(canon_path: &str, cache: &mut HashMap<char, Drive>) -> Drive {
-    let b = canon_path.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        let letter = b[0] as char;
+    if let Some(letter) = drive_letter(canon_path) {
         cache.entry(letter).or_insert_with(|| physical_drive(letter)).clone()
     } else {
         // A network share or another kind of path: one worker per server and share.
@@ -398,20 +367,16 @@ struct Meter<'a> {
     current: Option<String>,
     last: Option<Instant>,
     dirty: bool,
-    /// True while the receiver is running, so a panic can be told to be its own.
-    in_callback: bool,
     on_event: &'a mut dyn FnMut(ScanEvent),
 }
 
 impl<'a> Meter<'a> {
     fn new(on_event: &'a mut dyn FnMut(ScanEvent)) -> Self {
-        Meter { checked: 0, total: 0, current: None, last: None, dirty: false, in_callback: false, on_event }
+        Meter { checked: 0, total: 0, current: None, last: None, dirty: false, on_event }
     }
 
     fn send(&mut self, e: ScanEvent) {
-        self.in_callback = true;
         (self.on_event)(e);
-        self.in_callback = false;
     }
 
     /// Something changed; send it if it has been long enough since the last one.
@@ -633,7 +598,7 @@ fn read_phase(
 
 /// Why this copy can't be removed, if it can't: the protected places first, then the recycle pre-checks.
 fn lock_of(c: &Cand, size: u64, ctx: &Ctx) -> Option<Lock> {
-    lock_for(ctx.places, &c.canon, Why::Duplicate, &ctx.protected).or_else(|| ctx.facts.recycle_block(&c.path, size))
+    lock_for(ctx.places, &c.canon, Why::Duplicate, &ctx.protected).or_else(|| ctx.facts.recycle_block(&c.path, None, size)) // a copy is a file: nothing inside it
 }
 
 fn build_group(batch: &Prepared, set: &[usize], id: u32, ctx: &Ctx) -> Option<DupGroup> {
@@ -652,6 +617,7 @@ fn build_group(batch: &Prepared, set: &[usize], id: u32, ctx: &Ctx) -> Option<Du
         .zip(&locks)
         .enumerate()
         .map(|(i, (c, lock))| DupCopy {
+            id: i as u32,
             path: c.path.to_string_lossy().into_owned(),
             device_id: c.device_id.clone(),
             size,
@@ -660,7 +626,7 @@ fn build_group(batch: &Prepared, set: &[usize], id: u32, ctx: &Ctx) -> Option<Du
             suggested_keep: i == keep,
         })
         .collect();
-    Some(DupGroup { id, name, size, copies, freeable })
+    Some(DupGroup { scan: 0, id, name, size, copies, freeable })
 }
 
 #[derive(Clone, Copy)]
@@ -894,7 +860,7 @@ mod tests {
         fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
             RealFacts.file_id(p)
         }
-        fn recycle_block(&self, p: &Path, _batch_bytes: u64) -> Option<Lock> {
+        fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, _batch_bytes: u64) -> Option<Lock> {
             self.no_bin.contains(p).then_some(Lock::NoRecycleBin)
         }
     }
@@ -925,10 +891,6 @@ mod tests {
             .iter()
             .filter_map(|e| if let ScanEvent::Group(g) = e { Some(g) } else { None })
             .collect()
-    }
-
-    fn done_count(events: &[ScanEvent]) -> usize {
-        events.iter().filter(|e| matches!(e, ScanEvent::Done)).count()
     }
 
     fn paths_of(g: &DupGroup) -> HashSet<String> {
@@ -965,8 +927,6 @@ mod tests {
         assert_eq!(g.name, Path::new(&kept.path).file_name().unwrap().to_string_lossy());
         // The locked copy stays, so the other one can go.
         assert_eq!(g.freeable, 2 * MB as u64);
-        assert_eq!(done_count(&ev), 1);
-        assert!(matches!(ev.last(), Some(ScanEvent::Done)));
     }
 
     #[test]
@@ -975,7 +935,6 @@ mod tests {
         let (a, b) = (write(d.path(), "a", &data(2 * MB, 1)), write(d.path(), "b", &data(2 * MB, 2)));
         let ev = run(vec![batch(2 * MB, &[&a, &b])], &Fake::default());
         assert!(groups(&ev).is_empty());
-        assert_eq!(done_count(&ev), 1);
     }
 
     #[test]
@@ -1164,20 +1123,18 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_in_the_scan_still_ends_in_one_done() {
+    fn a_panic_in_the_scan_reaches_the_caller_who_reports_it() {
         let d = tempfile::tempdir().unwrap();
         let bytes = data(2 * MB, 93);
         let (a, b) = (write(d.path(), "a", &bytes), write(d.path(), "b", &bytes));
         let mut fake = Fake::default();
         fake.panics.insert(b.clone());
-        let ev = run(vec![batch(2 * MB, &[&a, &b])], &fake);
-        assert!(groups(&ev).is_empty());
-        assert_eq!(done_count(&ev), 1);
-        assert!(matches!(ev.last(), Some(ScanEvent::Done)));
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| run(vec![batch(2 * MB, &[&a, &b])], &fake)));
+        assert!(r.is_err(), "the scan doesn't swallow it or report an end of its own");
     }
 
     #[test]
-    fn a_panic_inside_on_event_does_not_send_a_second_done() {
+    fn a_panic_inside_on_event_is_not_swallowed_and_the_receiver_is_not_called_again() {
         let d = tempfile::tempdir().unwrap();
         let bytes = data(2 * MB, 94);
         let (a, b) = (write(d.path(), "a", &bytes), write(d.path(), "b", &bytes));
@@ -1191,7 +1148,6 @@ mod tests {
             });
         }));
         assert!(r.is_err(), "the receiver's panic is not swallowed");
-        assert!(seen.iter().all(|e| !matches!(e, ScanEvent::Done)), "no Done after the receiver panicked");
         assert_eq!(seen.iter().filter(|e| matches!(e, ScanEvent::Group(_))).count(), 1, "not called again");
     }
 
@@ -1202,7 +1158,6 @@ mod tests {
         let (a, b) = (write(d.path(), "a", &bytes), write(d.path(), "b", &bytes));
         let ev = run(vec![batch(MB - 1, &[&a, &b])], &Fake::default());
         assert!(groups(&ev).is_empty());
-        assert_eq!(done_count(&ev), 1);
         // Exactly the minimum is read.
         let bytes = data(MB, 4);
         let (a, b) = (write(d.path(), "c", &bytes), write(d.path(), "d", &bytes));
@@ -1285,7 +1240,6 @@ mod tests {
             |_| {},
         );
         assert!(groups(&ev).is_empty(), "both copies are protected");
-        assert_eq!(done_count(&ev), 1);
 
         // Both locked by the pre-checks: still nothing removable.
         let (c, e) = (write(d.path(), "c", &bytes), write(d.path(), "e", &bytes));
@@ -1393,23 +1347,19 @@ mod tests {
         let gs = groups(&ev);
         assert_eq!(gs.len(), 1, "the group already sent stays, nothing after it");
         assert_eq!(gs[0].size, 4 * MB as u64);
-        assert_eq!(done_count(&ev), 1);
-        assert!(matches!(ev.last(), Some(ScanEvent::Done)));
     }
 
     #[test]
-    fn done_is_sent_exactly_once_even_when_cancelled_before_the_start() {
+    fn cancelled_before_the_start_finds_and_sends_nothing() {
         let d = tempfile::tempdir().unwrap();
         let bytes = data(2 * MB, 20);
         let (a, b) = (write(d.path(), "a", &bytes), write(d.path(), "b", &bytes));
         let cancel = AtomicBool::new(true);
         let ev = run_full(vec![batch(2 * MB, &[&a, &b])], &places(), &[], &Fake::default(), &cancel, |_| {});
         assert!(groups(&ev).is_empty());
-        assert_eq!(done_count(&ev), 1);
-        assert!(matches!(ev.last(), Some(ScanEvent::Done)));
         // And with nothing to do at all.
         let ev = run(Vec::new(), &Fake::default());
-        assert_eq!(ev, vec![ScanEvent::Done]);
+        assert!(ev.is_empty());
     }
 
     #[test]
@@ -1442,7 +1392,6 @@ mod tests {
         assert_eq!(gs.len(), 1);
         assert_eq!(gs[0].copies.len(), 2);
         assert!(!gone.exists());
-        assert_eq!(done_count(&ev), 1);
     }
 
     #[test]
@@ -1456,7 +1405,6 @@ mod tests {
         let gs = groups(&ev);
         assert_eq!(gs.len(), 1);
         assert_eq!(gs[0].copies.len(), 2);
-        assert_eq!(done_count(&ev), 1);
     }
 
     #[test]
@@ -1547,13 +1495,14 @@ mod tests {
     }
 
     fn copy(path: &str, modified: i64, lock: Option<Lock>) -> DupCopy {
-        DupCopy { path: path.into(), device_id: "d".into(), size: 5, modified, lock, suggested_keep: false }
+        DupCopy { id: 0, path: path.into(), device_id: "d".into(), size: 5, modified, lock, suggested_keep: false }
     }
 
     #[test]
     fn a_group_after_removals_is_gone_below_two_copies_or_with_nothing_to_free() {
         let (dl, keep, other) = ("D:\\Downloads\\x.bin", "D:\\keep\\x.bin", "D:\\other\\longer\\x.bin");
         let g = DupGroup {
+            scan: 0,
             id: 7,
             name: "x".into(),
             size: 5,
@@ -1648,6 +1597,5 @@ mod tests {
         });
         assert_eq!(groups(&events).len(), 8);
         assert!(groups(&events).iter().all(|g| g.copies.len() == 3));
-        assert_eq!(done_count(&events), 1);
     }
 }

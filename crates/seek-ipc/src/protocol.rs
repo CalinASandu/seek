@@ -5,10 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use seek_core::history::{DriveHistory, PastMonth};
 pub use seek_core::{Device, DeviceId, FolderFact, ResultRow, SortKey, SpaceNode, TypeTotal};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\seek-v1";
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Largest accepted frame (share index uploads can be big).
 pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
@@ -80,6 +81,11 @@ pub enum Request {
     /// What the index knows about each folder (full paths), parallel to `paths`; `None` where the
     /// folder is not in a loaded index of this PC. Read-only.
     FolderFacts { paths: Vec<String> },
+    /// Storage history of an own drive (fill samples, daily folder sizes, big files that went away) from
+    /// `from_ms` (unix epoch milliseconds) on. Another PC's, an app-fed or an unknown drive has none.
+    HistoryGet { device_id: DeviceId, from_ms: i64 },
+    /// How an own drive's current files arrived, month by month, per folder. Loads the drive's index.
+    HistoryPast { device_id: DeviceId },
 }
 
 /// A file in the service's data folder that no known drive owns. `modified` is unix epoch milliseconds.
@@ -128,6 +134,8 @@ pub enum Response {
     StaleData { files: Vec<StaleFile> },
     FolderFacts { facts: Vec<Option<FolderFact>> },
     Memory { report: MemoryReport },
+    History { history: DriveHistory },
+    HistoryPast { months: Vec<PastMonth> },
 }
 
 /// What the service's memory is made of. Sizes are in bytes.
@@ -314,6 +322,28 @@ mod tests {
             r#"{"type":"hub","hub":{"name":"H","addr":"tls://h.example","online":true,"lastSyncMs":9,"lastError":null,"pcs":[],"unlinked":false}}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&js).unwrap(), r);
+    }
+
+    #[test]
+    fn history_json_shapes() {
+        let r = Request::HistoryGet { device_id: uuid::Uuid::nil(), from_ms: 5 };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"type":"historyGet","deviceId":"00000000-0000-0000-0000-000000000000","fromMs":5}"#
+        );
+        let p = Request::HistoryPast { device_id: uuid::Uuid::nil() };
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"{"type":"historyPast","deviceId":"00000000-0000-0000-0000-000000000000"}"#
+        );
+        let history = DriveHistory::default();
+        let js = serde_json::to_string(&Response::History { history: history.clone() }).unwrap();
+        assert_eq!(js, r#"{"type":"history","history":{"version":1,"fill":[],"folders":[],"gone":[]}}"#);
+        assert_eq!(serde_json::from_str::<Response>(&js).unwrap(), Response::History { history });
+        let months = vec![PastMonth { month_ms: 1, folders: vec![(r"C:\Users".into(), 2)] }];
+        let js = serde_json::to_string(&Response::HistoryPast { months: months.clone() }).unwrap();
+        assert_eq!(js, r#"{"type":"historyPast","months":[{"monthMs":1,"folders":[["C:\\Users",2]]}]}"#);
+        assert_eq!(serde_json::from_str::<Response>(&js).unwrap(), Response::HistoryPast { months });
     }
 
     #[test]

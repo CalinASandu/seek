@@ -102,9 +102,15 @@ const AppItem = memo(function AppItem({
       <div className="cl-row-inner">
         <div className="app-line">
           <button className="cl-head app-pick" aria-pressed={selected} onClick={() => onSelect(selected ? null : app.id)}>
-            <span className="app-tile" style={{ background: `color-mix(in srgb, var(${hueOf(app.name)}) 18%, transparent)`, color: `var(${hueOf(app.name)})` }} aria-hidden="true">
-              {app.name.replace(/^[^A-Za-z0-9]+/, "").charAt(0).toUpperCase()}
-            </span>
+            {app.icon ? (
+              <span className="app-tile" aria-hidden="true">
+                <img className="app-icon" src={app.icon} alt="" draggable={false} />
+              </span>
+            ) : (
+              <span className="app-tile" style={{ background: `color-mix(in srgb, var(${hueOf(app.name)}) 18%, transparent)`, color: `var(${hueOf(app.name)})` }} aria-hidden="true">
+                {app.name.replace(/^[^A-Za-z0-9]+/, "").charAt(0).toUpperCase()}
+              </span>
+            )}
             <span className="cl-main">
               <span className="cl-name">
                 <span className="cl-name-text">{app.name}</span>

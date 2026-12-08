@@ -260,6 +260,48 @@ describe("Paths from the engine", () => {
   });
 });
 
+describe("After a removal the duplicate groups come from the backend", () => {
+  const gate: { hold: Promise<void> | null } = { hold: null };
+  async function scanned() {
+    const base = makeApi();
+    await base.cleanScanStart([]);
+    await tick();
+    // the snapshot can be held back, to look at what the window does while it is on its way
+    const api: SeekApi = { ...base, cleanScanState: async () => (gate.hold && (await gate.hold), base.cleanScanState()) };
+    const ctl = createCleanController(api);
+    ctl.attach();
+    await waitFor(() => expect(ctl.dup.get().groups.length).toBeGreaterThan(5));
+    return { base, ctl };
+  }
+
+  it("replaces the groups with the backend's snapshot and keeps the rows that did not change", async () => {
+    const { base, ctl } = await scanned();
+    const [a, b] = ctl.dup.get().groups.filter((g) => g.copies.length === 2 && g.copies.every((c) => c.lock === null)) as [DupGroup, DupGroup];
+    const prepared = await base.cleanPrepare({ kind: "duplicates", scan: a.scan, groups: [{ group: a.id, copies: [a.copies[0]!.id] }] });
+    await base.cleanCommit(prepared.token, prepared.items.map((i) => i.id));
+    ctl.moveOut([a.copies[0]!.path], null);
+    await waitFor(() => expect(ctl.dup.get().groups.find((g) => g.id === a.id)).toBeUndefined());
+    expect(ctl.dup.get().groups.find((g) => g.id === b.id)).toBe(b);
+    expect(ctl.leaving.get().size).toBe(0);
+    ctl.detach();
+  });
+
+  it("keeps the rows leaving until the snapshot has arrived", async () => {
+    const { ctl } = await scanned();
+    let release: () => void = () => {};
+    gate.hold = new Promise<void>((r) => (release = r));
+    const g = ctl.dup.get().groups[0]!;
+    ctl.leaving.set(new Map([[`g:${g.id}`, 0]]));
+    ctl.moveOut([g.copies[0]!.path], null);
+    await tick();
+    expect(ctl.leaving.get().size).toBe(1);
+    gate.hold = null;
+    release();
+    await waitFor(() => expect(ctl.leaving.get().size).toBe(0));
+    ctl.detach();
+  });
+});
+
 describe("Ticks stay true to the data", () => {
   it("adopt drops ticks of vanished copies and of groups that are gone", async () => {
     const base = makeApi();
@@ -286,8 +328,8 @@ describe("Ticks stay true to the data", () => {
 
   it("adopt re-runs the last-copy rule for a group whose copies changed", async () => {
     const base = makeApi();
-    const mk = (path: string) => ({ path, deviceId: "d", size: 10, modified: 1, lock: null, suggestedKeep: false });
-    const g3: DupGroup = { id: 1, name: "f", size: 10, freeable: 20, copies: [mk("D:\\a"), mk("D:\\b"), mk("D:\\c")] };
+    const mk = (path: string, id: number) => ({ id, path, deviceId: "d", size: 10, modified: 1, lock: null, suggestedKeep: false });
+    const g3: DupGroup = { scan: 1, id: 1, name: "f", size: 10, freeable: 20, copies: [mk("D:\\a", 0), mk("D:\\b", 1), mk("D:\\c", 2)] };
     let state = { running: false, found: [g3], otherPcs: [], checkedBytes: 0, totalBytes: 0, current: null as string | null };
     const ctl = createCleanController({ ...base, cleanScanState: async () => state, onCleanEvent: () => () => {} });
     ctl.attach();
@@ -325,9 +367,9 @@ describe("Ticks stay true to the data", () => {
 
 describe("Use suggestions, the last-copy rule and protection", () => {
   const copy = (path: string, over: Partial<DupGroup["copies"][number]> = {}) => ({
-    path, deviceId: "d", size: 10, modified: 1, lock: null, suggestedKeep: false, ...over,
+    id: 0, path, deviceId: "d", size: 10, modified: 1, lock: null, suggestedKeep: false, ...over,
   });
-  const group = (id: number, copies: DupGroup["copies"]): DupGroup => ({ id, name: "f", size: 10, copies, freeable: 10 });
+  const group = (id: number, copies: DupGroup["copies"]): DupGroup => ({ scan: 1, id, name: "f", size: 10, copies, freeable: 10 });
 
   it("ticks all but the keep in every group, whatever the group looks like", async () => {
     const base = makeApi();
@@ -451,6 +493,16 @@ describe("Design fixes", () => {
     await user.click(tab("Apps"));
     await screen.findByText("No apps found");
     expect(document.querySelector(".clean-figure")).toHaveTextContent("Apps");
+  });
+
+  it("shows an app's icon in its row, and the letter tile when it has none", async () => {
+    const user = await openClean();
+    await user.click(tab("Apps"));
+    const chrome = (await screen.findByText("Google Chrome")).closest("li")!;
+    expect(chrome.querySelector("img.app-icon")).not.toBeNull();
+    const vlc = screen.getByText("VLC media player").closest("li")!;
+    expect(vlc.querySelector("img")).toBeNull();
+    expect(vlc.querySelector(".app-tile")).toHaveTextContent("V");
   });
 
   it("puts Uninstall where the date was, so nothing shifts", async () => {

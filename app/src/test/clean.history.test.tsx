@@ -86,9 +86,8 @@ describe("Recently removed", () => {
     const api: SeekApi = {
       ...b,
       openRecycleBin,
-      cleanCommit: async (token, ids) => ({ ...(await b.cleanCommit(token, ids)), historyError: said }),
       // nothing of this commit reached the history
-      cleanHistory: async () => [],
+      cleanCommit: async (token, ids) => ({ ...(await b.cleanCommit(token, ids)), historyError: said, recorded: [] }),
     };
     const user = userEvent.setup();
     render(<App api={api} />);
@@ -139,18 +138,39 @@ describe("Recently removed", () => {
   it("offers the Recycle Bin, not Put back, when every recorded item was moved by the admin step", async () => {
     const said = "Moved to the Recycle Bin, but they weren't recorded. Access is denied. Put them back from the Recycle Bin if needed.";
     const b = base();
-    let last: Awaited<ReturnType<SeekApi["cleanCommit"]>> | null = null;
     const api: SeekApi = {
       ...b,
-      cleanCommit: async (token, ids) => (last = { ...(await b.cleanCommit(token, ids)), historyError: said }),
-      cleanHistory: async () =>
-        (last?.items ?? []).flatMap((i) =>
-          i.outcome.kind === "moved" ? [entry({ id: "adm", originalPath: i.path, binPath: i.outcome.binPath, needsAdmin: true })] : [],
-        ),
+      cleanCommit: async (token, ids) => {
+        const r = await b.cleanCommit(token, ids);
+        return { ...r, historyError: said, recorded: r.recorded.map((x) => ({ ...x, needsAdmin: true })) };
+      },
     };
     const { done } = await reviewOne(api);
     expect(await within(done).findByRole("button", { name: "Open Recycle Bin" })).toBeInTheDocument();
     expect(within(done).queryByRole("button", { name: "Put back" })).toBeNull();
+  });
+
+  it("puts back by the history ids the commit returned, without reading the history", async () => {
+    const b = base();
+    const cleanHistory = vi.fn(b.cleanHistory);
+    const cleanPutBack = vi.fn(async (ids: string[]) => ids.map((id) => ({ id, restored: true, reason: null })));
+    let recorded: string[] = [];
+    const api: SeekApi = {
+      ...b,
+      cleanHistory,
+      cleanPutBack,
+      cleanCommit: async (token, ids) => {
+        const r = await b.cleanCommit(token, ids);
+        recorded = r.recorded.map((x) => x.id);
+        return r;
+      },
+    };
+    const { user, done } = await reviewOne(api);
+    await user.click(within(done).getByRole("button", { name: "Put back" }));
+    expect(await within(done).findByText(/Put back 1 item/)).toBeInTheDocument();
+    expect(recorded).toHaveLength(1);
+    expect(cleanPutBack).toHaveBeenCalledWith(recorded);
+    expect(cleanHistory).not.toHaveBeenCalled();
   });
 
   it("keeps Put back for the items that were recorded when only the admin items failed to be, and still shows the error", async () => {

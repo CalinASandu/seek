@@ -14,11 +14,6 @@ fn places() -> Places {
     )
 }
 
-/// Local time is UTC+2 for the tests: local midnight is two hours before UTC midnight.
-fn plus_two(naive: i64) -> Option<i64> {
-    Some(naive - 2 * 3_600_000)
-}
-
 fn entry(name: &str) -> RawEntry {
     RawEntry {
         hive: "HKLM".into(),
@@ -58,7 +53,7 @@ fn all_there<R>(f: impl FnOnce(&Ctx) -> R) -> R {
 }
 
 fn build(entries: Vec<RawEntry>) -> Vec<AppRow> {
-    all_there(|ctx| rows(entries, &places(), &[], ctx, &plus_two))
+    all_there(|ctx| rows(entries, &places(), &[], ctx))
 }
 
 fn find(e: &RawEntry) -> Option<Found> {
@@ -295,7 +290,7 @@ fn a_stale_install_location_falls_through_to_the_icon_then_the_uninstaller() {
     let f = with_ctx(&exists, &|_| true, |ctx| find_folder(&e, &places(), ctx, &[])).unwrap();
     assert_eq!(f.source, FolderSource::Uninstaller);
     // Nothing exists: no folder, but the app is still listed.
-    let rows = with_ctx(&|_| false, &|_| true, |ctx| rows(vec![e.clone()], &places(), &[], ctx, &plus_two));
+    let rows = with_ctx(&|_| false, &|_| true, |ctx| rows(vec![e.clone()], &places(), &[], ctx));
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].folder, None);
 }
@@ -420,7 +415,7 @@ fn found_by_id_gives_the_list_row_entry_and_command_with_the_others_known() {
     let mut photoshop = entry("Photoshop");
     photoshop.install_location = r"C:\Program Files\Adobe\Adobe Photoshop 2026".into();
     let entries = vec![premiere, photoshop];
-    let all = all_there(|ctx| found_apps(entries.clone(), &places(), &[], ctx, &plus_two));
+    let all = all_there(|ctx| found_apps(entries.clone(), &places(), &[], ctx));
     let found = all.iter().find(|f| f.row.id == r"HKLM64\{Premiere}").unwrap();
     assert_eq!(found.row.folder, None, "the Adobe folder holds Photoshop's");
     assert_eq!(found.entry.key, "{Premiere}");
@@ -667,7 +662,7 @@ fn running_is_an_exe_inside_the_app_folder() {
 
     let mut e = entry("Acme");
     e.install_location = r"C:\Program Files\Acme".into();
-    let shown = all_there(|ctx| rows(vec![e.clone()], &places(), &exes, ctx, &plus_two));
+    let shown = all_there(|ctx| rows(vec![e.clone()], &places(), &exes, ctx));
     assert!(shown[0].running);
 }
 
@@ -677,42 +672,30 @@ fn running_uses_only_a_folder_that_survived_the_rules() {
     let mut e = entry("Rooted");
     e.uninstall_string = r#""C:\Program Files\unins.exe""#.into();
     let exes = vec![r"C:\Program Files\other.exe".to_string()];
-    let shown = all_there(|ctx| rows(vec![e], &places(), &exes, ctx, &plus_two));
+    let shown = all_there(|ctx| rows(vec![e], &places(), &exes, ctx));
     assert_eq!(shown[0].folder, None);
     assert!(!shown[0].running);
 }
 
 // ---- dates and sizes ------------------------------------------------------------------------------------------------
 
+/// Local midnight is within 14 hours of UTC midnight, whatever the time zone.
+fn near(got: Option<i64>, utc_midnight: i64) -> bool {
+    got.is_some_and(|ms| (ms - utc_midnight).abs() <= 14 * 3_600_000)
+}
+
 #[test]
 fn install_date_is_local_midnight_in_epoch_milliseconds() {
-    // 2024-03-05 00:00 at UTC+2 is 2024-03-04 22:00 UTC.
-    assert_eq!(install_date_ms("20240305", &plus_two), Some(1_709_589_600_000));
-    assert_eq!(install_date_ms("19800101", &|n| Some(n)), Some(315_532_800_000));
-    assert_eq!(install_date_ms(" 20240229 ", &|n| Some(n)), Some(1_709_164_800_000));
+    assert!(near(install_date_ms("20240305"), 1_709_596_800_000));
+    assert!(near(install_date_ms("19800101"), 315_532_800_000));
+    assert!(near(install_date_ms(" 20240229 "), 1_709_164_800_000));
 }
 
 #[test]
 fn a_bad_install_date_is_null_not_a_panic() {
     for bad in ["", "2024", "2024-03-05", "20241301", "20240230", "20230229", "00000000", "20240300", "abcdefgh", "2024030é", "999999999", "-2024030"] {
-        assert_eq!(install_date_ms(bad, &|n| Some(n)), None, "{bad:?}");
+        assert_eq!(install_date_ms(bad), None, "{bad:?}");
     }
-    assert_eq!(install_date_ms("20240305", &|_| None), None);
-}
-
-#[test]
-fn civil_date_arithmetic_round_trips() {
-    for days in [-1000i64, 0, 59, 60, 365, 11_017, 19_782, 47_482] {
-        let (y, m, d) = civil_from_days(days);
-        assert_eq!(days_from_civil(y, m, d), days);
-    }
-}
-
-#[test]
-fn the_real_local_time_conversion_is_within_a_day_of_the_naive_one() {
-    let naive = days_from_civil(2024, 7, 1) * DAY_MS;
-    let utc = local_to_utc_ms(naive).expect("the time zone can be read");
-    assert!((utc - naive).abs() <= 15 * 3_600_000);
 }
 
 #[test]

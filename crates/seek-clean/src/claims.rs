@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::facts::ClaimCheck;
-use crate::paths::{canon, canon_lexical, is_inside};
+use crate::paths::{canon, canon_lexical, drive_letter, is_inside};
 
 /// Folders that belong to Windows or are shared by everything, matched on the folder's own name,
 /// case-insensitively. One table, with its own tests. No third-party vendor belongs here: an
@@ -336,15 +336,13 @@ pub(crate) fn should_expand_short_names(path: &str, drive_type: &mut dyn FnMut(c
     if !path.contains('~') {
         return false;
     }
-    let b = path.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && drive_type(b[0] as char) == DRIVE_FIXED
+    drive_letter(path).is_some_and(|d| drive_type(d) == DRIVE_FIXED)
 }
 
 /// True if `path` starts with a drive letter whose type `drive_type` says is a fixed local disk.
 /// UNC paths, relative paths and removable, optical, network or unknown drives are not.
 pub(crate) fn on_fixed_drive(path: &str, drive_type: &mut dyn FnMut(char) -> u32) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && drive_type((b[0] as char).to_ascii_uppercase()) == DRIVE_FIXED
+    drive_letter(path).is_some_and(|d| drive_type(d.to_ascii_uppercase()) == DRIVE_FIXED)
 }
 
 /// [`on_fixed_drive`] asked of this PC. Nothing is read from the path itself.
@@ -643,7 +641,34 @@ pub(crate) fn target_present(target: &str) -> bool {
 /// Where each Start Menu shortcut points, as written in the shortcut (`%VAR%` not yet expanded).
 /// `None` for one that can't be opened. Only reads.
 pub(crate) fn link_targets(files: &[std::path::PathBuf]) -> Vec<Option<String>> {
-    real::link_targets(files)
+    real::link_targets(files).unwrap_or_else(|| vec![None; files.len()])
+}
+
+/// Adds the `.lnk` files under `dir` to `out`, up to `cap` in all and 8 folders deep. Links and
+/// junctions are not followed, and a link named `.lnk` is not taken. A folder that is not there is
+/// fine; an unreadable `dir` is an error and an unreadable folder below it is counted in `skipped`.
+pub(crate) fn lnk_files(dir: &Path, depth: u32, cap: usize, out: &mut Vec<std::path::PathBuf>, skipped: &mut usize) -> Result<(), String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) if depth > 0 => {
+            *skipped += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in rd {
+        let Some((path, ft)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))).ok() else {
+            *skipped += 1;
+            continue;
+        };
+        if ft.is_dir() && depth < 8 {
+            lnk_files(&path, depth + 1, cap, out, skipped)?;
+        } else if ft.is_file() && out.len() < cap && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// The full path of every running program's exe, as Windows reports it (programs of other users
@@ -766,24 +791,21 @@ pub fn add_process(parts: &mut ClaimParts, image: &str) {
 
 // ---- keeping it fresh ----------------------------------------------------------------------------
 
-type Reader = Box<dyn Fn() -> SystemClaims + Send + Sync>;
-type Clock = Box<dyn Fn() -> Duration + Send + Sync>;
-
-/// A list that is read on first use and again once it is older than `max_age`.
-struct Cached {
-    read: Reader,
+/// One list that is read on first use and again once it is older than `max_age`.
+struct Snapshot {
+    read: Box<dyn Fn() -> SystemClaims + Send + Sync>,
     max_age: Duration,
     slot: Mutex<Option<(Duration, Arc<SystemClaims>)>>,
 }
 
-impl Cached {
-    fn new(read: Reader, max_age: Duration) -> Cached {
-        Cached { read, max_age, slot: Mutex::new(None) }
+impl Snapshot {
+    /// A panic elsewhere must not stop folders being checked: the data is only a snapshot.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(Duration, Arc<SystemClaims>)>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn current(&self, clock: &dyn Fn() -> Duration) -> Arc<SystemClaims> {
-        // A panic elsewhere must not stop folders being checked: the data is only a snapshot.
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.slot();
         // Taken after any wait for the lock, so it is not older than the read that just finished.
         let now = clock();
         if let Some((at, s)) = slot.as_ref() {
@@ -804,9 +826,9 @@ impl Cached {
 /// cost far more to read and change far less, after 30.
 pub struct LiveClaims {
     /// Time since some fixed start; only differences matter.
-    clock: Clock,
-    installed: Cached,
-    running: Cached,
+    clock: Box<dyn Fn() -> Duration + Send + Sync>,
+    installed: Snapshot,
+    running: Snapshot,
 }
 
 impl LiveClaims {
@@ -822,20 +844,26 @@ impl LiveClaims {
     }
 
     /// For tests: readers and a clock they control.
-    pub fn with_readers(installed: Reader, installed_age: Duration, running: Reader, running_age: Duration, clock: Clock) -> LiveClaims {
-        LiveClaims { clock, installed: Cached::new(installed, installed_age), running: Cached::new(running, running_age) }
+    pub fn with_readers(
+        installed: Box<dyn Fn() -> SystemClaims + Send + Sync>,
+        installed_age: Duration,
+        running: Box<dyn Fn() -> SystemClaims + Send + Sync>,
+        running_age: Duration,
+        clock: Box<dyn Fn() -> Duration + Send + Sync>,
+    ) -> LiveClaims {
+        let snap = |read, max_age| Snapshot { read, max_age, slot: Mutex::new(None) };
+        LiveClaims { clock, installed: snap(installed, installed_age), running: snap(running, running_age) }
     }
 
     /// Forgets both snapshots: the next question reads installed apps and running programs again.
     pub fn refresh(&self) {
-        for list in [&self.installed, &self.running] {
-            *list.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+        *self.installed.slot() = None;
+        *self.running.slot() = None;
     }
 
     /// True while a snapshot of installed apps or running programs is held in memory.
     pub fn holds_snapshots(&self) -> bool {
-        [&self.installed, &self.running].iter().any(|l| l.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.installed.slot().is_some() || self.running.slot().is_some()
     }
 
     #[cfg(test)]
@@ -866,11 +894,10 @@ mod real {
     use std::path::Path;
 
     use windows::core::{Interface, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, WIN32_FIND_DATAW};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, COINIT, STGM_READ};
+    use crate::paths::{Com, OwnedHandle};
     use windows::Win32::System::ProcessStatus::K32EnumProcesses;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -1205,19 +1232,16 @@ mod real {
             if pid == 0 {
                 continue;
             }
-            // SAFETY: a limited query handle, closed below.
-            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            // SAFETY: a limited query handle, closed when `h` drops.
+            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }).map(OwnedHandle) else {
                 parts.skipped.processes += 1;
                 continue;
             };
             let mut buf = vec![0u16; 32768];
             let mut len = buf.len() as u32;
             // SAFETY: `buf` and `len` describe a valid buffer.
-            let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
-            // SAFETY: `h` came from OpenProcess.
-            unsafe {
-                let _ = CloseHandle(h);
-            }
+            let ok = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+            drop(h);
             if !ok {
                 parts.skipped.processes += 1;
                 continue;
@@ -1227,35 +1251,6 @@ mod real {
                 add_process(parts, &image);
             }
         }
-    }
-
-    fn shortcut_files(dir: &Path, depth: u32, out: &mut Vec<std::path::PathBuf>, skipped: &mut Skipped) -> Result<(), String> {
-        let rd = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if depth > 0 => {
-                skipped.shortcuts += 1;
-                return Ok(());
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        for entry in rd {
-            let Ok(entry) = entry else {
-                skipped.shortcuts += 1;
-                continue;
-            };
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                skipped.shortcuts += 1;
-                continue;
-            };
-            if ft.is_dir() && depth < 8 {
-                shortcut_files(&path, depth + 1, out, skipped)?;
-            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-                out.push(path);
-            }
-        }
-        Ok(())
     }
 
     /// # Safety
@@ -1290,24 +1285,22 @@ mod real {
         unsafe { GetVolumeInformationW(PCWSTR(wide(&root).as_ptr()), None, None, None, None, None) }.is_ok()
     }
 
-    /// The raw target of each shortcut (`None` for one that can't be opened), in order. Opens
-    /// them on a thread of its own: IShellLink wants its own apartment.
-    pub(super) fn link_targets(files: &[std::path::PathBuf]) -> Vec<Option<String>> {
+    /// The raw target of each shortcut (`None` for one that can't be opened), in order; `None`
+    /// overall when COM could not start. Opens them on a thread of its own: IShellLink wants its
+    /// own apartment.
+    pub(super) fn link_targets(files: &[std::path::PathBuf]) -> Option<Vec<Option<String>>> {
+        if files.is_empty() {
+            return Some(Vec::new());
+        }
         let files = files.to_vec();
-        let count = files.len();
         std::thread::spawn(move || {
-            // SAFETY: balanced with CoUninitialize below.
-            if files.is_empty() || unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
-                return vec![None; files.len()];
-            }
-            // SAFETY: COM is initialised on this thread.
-            let found = files.iter().map(|f| unsafe { link_target(f) }).collect();
-            // SAFETY: balanced with the CoInitializeEx above.
-            unsafe { CoUninitialize() };
-            found
+            let _com = Com::enter(COINIT(0)).ok()?;
+            // SAFETY: COM is initialised on this thread, until `_com` drops.
+            Some(files.iter().map(|f| unsafe { link_target(f) }).collect())
         })
         .join()
-        .unwrap_or_else(|_| vec![None; count])
+        .ok()
+        .flatten()
     }
 
     fn shortcuts(parts: &mut ClaimParts) {
@@ -1315,46 +1308,27 @@ mod real {
         for var in ["ProgramData", "APPDATA"] {
             let Some(base) = env(var) else { continue };
             let dir = Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs");
-            if let Err(e) = shortcut_files(&dir, 0, &mut files, &mut parts.skipped) {
+            if let Err(e) = lnk_files(&dir, 0, usize::MAX, &mut files, &mut parts.skipped.shortcuts) {
                 parts.failed.push(format!("the Start Menu shortcuts ({e})"));
                 return;
             }
         }
-        // IShellLink wants a single-threaded apartment; a fresh thread owns its own.
-        let done = std::thread::spawn(move || {
-            // SAFETY: balanced with CoUninitialize below.
-            if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
-                return None;
+        let Some(targets) = link_targets(&files) else {
+            parts.failed.push("the Start Menu shortcuts (COM could not start)".into());
+            return;
+        };
+        // Links exist and not one opened: the reader is broken, not the links.
+        let opened: Vec<bool> = targets.iter().map(Option::is_some).collect();
+        if every_link_failed(&opened) {
+            parts.failed.push("the Start Menu shortcuts (none could be opened)".into());
+            return;
+        }
+        for (file, target) in files.iter().zip(targets) {
+            let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            match target {
+                Some(t) => add_shortcut_if_there(parts, &name, &t, &env, &target_exists),
+                None => parts.skipped.shortcuts += 1,
             }
-            let found: Vec<(String, Option<String>)> = files
-                .iter()
-                .map(|f| {
-                    let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    // SAFETY: COM is initialised on this thread.
-                    (name, unsafe { link_target(f) })
-                })
-                .collect();
-            // SAFETY: balanced with the CoInitializeEx above.
-            unsafe { CoUninitialize() };
-            Some(found)
-        })
-        .join();
-        match done {
-            Ok(Some(found)) => {
-                // Links exist and not one opened: the reader is broken, not the links.
-                let opened: Vec<bool> = found.iter().map(|(_, t)| t.is_some()).collect();
-                if every_link_failed(&opened) {
-                    parts.failed.push("the Start Menu shortcuts (none could be opened)".into());
-                    return;
-                }
-                for (name, target) in found {
-                    match target {
-                        Some(t) => add_shortcut_if_there(parts, &name, &t, &env, &target_exists),
-                        None => parts.skipped.shortcuts += 1,
-                    }
-                }
-            }
-            _ => parts.failed.push("the Start Menu shortcuts (COM could not start)".into()),
         }
     }
 

@@ -16,6 +16,7 @@ import type {
 } from "./types";
 import { HUB_ERR_WRONG_CODE } from "../lib/pcs";
 import { createMockSpace } from "./mockSpace";
+import { createMockHistory } from "./mockHistory";
 import { createMockClean, type CleanScenario } from "./mockClean";
 
 export interface MockOptions {
@@ -341,6 +342,7 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
       })),
     now,
   );
+  const history = createMockHistory(now);
   const pcName = (host: string) => (host === MOCK_THIS_PC ? thisPc.name : peers.find((p) => p.hostId === host)?.name ?? "");
 
   function ensureTimer() {
@@ -605,6 +607,14 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
     async spaceTypes(deviceId, path) {
       await delay();
       return space.types(deviceId, path);
+    },
+    async historyGet(deviceId, fromMs) {
+      await delay();
+      return history.get(deviceId, fromMs);
+    },
+    async historyPast(deviceId) {
+      await delay();
+      return history.past(deviceId);
     },
     onEvent(cb) {
       listeners.add(cb);

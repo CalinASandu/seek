@@ -281,6 +281,20 @@ async fn handle(state: Arc<State>, conn: Arc<Conn>, req: Request) -> Response {
             })
             .await
         }
+        Request::HistoryGet { device_id, from_ms } => {
+            tokio::task::spawn_blocking(move || Response::History {
+                history: state.history_get(device_id, from_ms, &conn.sid, conn.elevated, &conn.hidden),
+            })
+            .await
+            .unwrap_or_else(|e| err(format!("history failed: {e}")))
+        }
+        Request::HistoryPast { device_id } => {
+            tokio::task::spawn_blocking(move || Response::HistoryPast {
+                months: state.history_past(device_id, &conn.sid, conn.elevated, &conn.hidden),
+            })
+            .await
+            .unwrap_or_else(|e| err(format!("history failed: {e}")))
+        }
         Request::SameSizeFiles { min_size, device_ids, cursor, limit } => {
             same_size_files(state, conn, min_size, device_ids, cursor, limit).await
         }
@@ -773,6 +787,7 @@ fn forget(state: &Arc<State>, id: DeviceId) -> Response {
     state.dirty.lock().unwrap().remove(&id);
     let _ = std::fs::remove_file(state.index_path(id));
     state.remove_journal(id);
+    state.history.forget(id);
     state.save_registry();
     state.emit(seek_ipc::Event::DevicesChanged);
     state.invalidate();

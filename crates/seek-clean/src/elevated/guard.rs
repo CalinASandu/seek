@@ -9,12 +9,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{
-    GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
 
 use crate::engine::Guard;
-use crate::paths::{canon, is_inside};
+use crate::paths::{canon, final_path, is_inside};
 
 pub const CHANGED_ABOVE: &str = "A folder above this changed while Seek was removing it, so it was left in place.";
 
@@ -68,21 +66,5 @@ fn open_plain_folder(expected: &str) -> Option<File> {
     if meta.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
         return None;
     }
-    (final_path(&f)? == expected).then_some(f)
-}
-
-fn final_path(f: &File) -> Option<String> {
-    let h = HANDLE(f.as_raw_handle());
-    let mut buf = vec![0u16; 1024];
-    loop {
-        // SAFETY: a valid handle and a valid buffer.
-        let n = unsafe { GetFinalPathNameByHandleW(h, &mut buf, FILE_NAME_NORMALIZED) } as usize;
-        if n == 0 {
-            return None;
-        }
-        if n < buf.len() {
-            return Some(canon(Path::new(&String::from_utf16_lossy(&buf[..n]))));
-        }
-        buf = vec![0u16; n + 1];
-    }
+    (final_path(HANDLE(f.as_raw_handle()))? == expected).then_some(f)
 }

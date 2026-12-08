@@ -247,3 +247,19 @@ pub async fn space_types(link: Link<'_>, device_id: DeviceId, path: String) -> R
         other => Err(unexpected(other)),
     }
 }
+
+#[tauri::command]
+pub async fn history_get(link: Link<'_>, device_id: DeviceId, from_ms: i64) -> Result<Value, String> {
+    match link.request(Request::HistoryGet { device_id, from_ms }).await? {
+        Response::History { history } => serde_json::to_value(history).map_err(|e| e.to_string()),
+        other => Err(unexpected(other)),
+    }
+}
+
+#[tauri::command]
+pub async fn history_past(link: Link<'_>, device_id: DeviceId) -> Result<Value, String> {
+    match link.request(Request::HistoryPast { device_id }).await? {
+        Response::HistoryPast { months } => serde_json::to_value(months).map_err(|e| e.to_string()),
+        other => Err(unexpected(other)),
+    }
+}

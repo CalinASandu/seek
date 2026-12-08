@@ -170,6 +170,8 @@ export interface Reason {
 }
 
 export interface DupCopy {
+  /** Names the copy within its group. */
+  id: number;
   path: string;
   deviceId: string;
   size: number;
@@ -178,6 +180,8 @@ export interface DupCopy {
   suggestedKeep: boolean;
 }
 export interface DupGroup {
+  /** The scan that found it. */
+  scan: number;
   id: number;
   name: string;
   size: number;
@@ -213,6 +217,8 @@ export type CleanEvent =
   | { type: "notice"; text: string };
 
 export interface LeftoverRow {
+  /** What a review asks the row by. */
+  id: number;
   path: string;
   parent: string;
   size: number;
@@ -239,10 +245,11 @@ export interface AppRow {
   running: boolean;
 }
 
+/** Everything is named by id: the backend resolves it against the results and lists it kept. */
 export type PrepareRequest =
-  | { kind: "duplicates"; groups: { path: string; deviceId: string }[][] }
-  | { kind: "folders"; why: Why; folders: { path: string; level: Level | null; reasons: Reason[] }[]; appId?: string }
-  | { kind: "stale"; files: string[] };
+  | { kind: "duplicates"; scan: number; groups: { group: number; copies: number[] }[] }
+  | { kind: "folders"; why: Why; ids: number[]; appId?: string }
+  | { kind: "stale"; ids: number[] };
 
 export interface ReviewItem {
   id: number;
@@ -271,10 +278,19 @@ export interface ItemOutcome {
   size: number;
   outcome: Outcome;
 }
+/** A moved item as Recently removed holds it: what Put back is asked by. */
+export interface Recorded {
+  id: string;
+  path: string;
+  /** The admin step moved it: Put back can't restore it, the Recycle Bin can. */
+  needsAdmin: boolean;
+}
 export interface CommitResult {
   items: ItemOutcome[];
   movedBytes: number;
   stoppedEarly: string | null;
+  /** The moved items that reached Recently removed; empty when nothing could be recorded. */
+  recorded: Recorded[];
   /** Why Recently removed couldn't record this commit (the items were moved all the same). */
   historyError: string | null;
   /** A plain notice about Recently removed (a damaged file was set aside and started again). Put back still works. */
@@ -305,6 +321,36 @@ export interface PutBackResult {
 }
 
 export type UninstallState = "running" | "finished" | "unresolved";
+
+// ---- Storage history (Overview) ----
+/** A drive's used space at one moment. */
+export interface FillSample {
+  timeMs: number;
+  used: number;
+  total: number;
+}
+/** Sizes of the tracked folders on one day: `[full path, bytes]`; `""` is everything else. */
+export interface FolderSnapshot {
+  dayMs: number;
+  folders: [string, number][];
+}
+/** A big file that disappeared, and when Seek saw it go. */
+export interface GoneFile {
+  path: string;
+  size: number;
+  seenMs: number;
+}
+export interface DriveHistory {
+  version: number;
+  fill: FillSample[];
+  folders: FolderSnapshot[];
+  gone: GoneFile[];
+}
+/** Bytes of today's files that arrived in one month, per tracked folder: rebuilt from file dates. */
+export interface PastMonth {
+  monthMs: number;
+  folders: [string, number][];
+}
 
 export interface SeekApi {
   search(query: string, sort: SortKey, descending: boolean): Promise<SearchOutcome>;
@@ -343,6 +389,10 @@ export interface SeekApi {
   spaceTree(deviceId: string, path: string, depth: number): Promise<SpaceNode>;
   spaceLargest(deviceId: string, path: string, limit: number): Promise<ResultRow[]>;
   spaceTypes(deviceId: string, path: string): Promise<TypeTotal[]>;
+  /** A drive's recorded history from `fromMs` on (empty for drives without history). */
+  historyGet(deviceId: string, fromMs: number): Promise<DriveHistory>;
+  /** How today's files arrived, month by month: rebuilt from file dates. */
+  historyPast(deviceId: string): Promise<PastMonth[]>;
   onEvent(cb: (e: SeekEvent) => void): () => void;
 
   // ---- Decimator (Cleanup) ----
@@ -354,10 +404,12 @@ export interface SeekApi {
   cleanScanCancel(): Promise<void>;
   cleanScanState(): Promise<DupScanState>;
   onCleanEvent(cb: (e: CleanEvent) => void): () => void;
+  /** Most likely left over first, the biggest first within a level: the backend sorts once. */
   cleanLeftovers(): Promise<LeftoverRow[]>;
   cleanApps(): Promise<AppRow[]>;
   cleanPrepare(req: PrepareRequest): Promise<Prepared>;
   cleanCommit(token: string, ids: number[]): Promise<CommitResult>;
+  /** Newest first: the backend sorts once. */
   cleanHistory(): Promise<HistoryEntry[]>;
   cleanPutBack(entryIds: string[]): Promise<PutBackResult[]>;
   uninstallStart(appId: string): Promise<void>;

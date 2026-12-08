@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type CSSProperties } from "react";
 import { ChevronRight, Folder, FolderCheck } from "lucide-react";
 import type { LeftoverRow, PrepareRequest, Why } from "../../api/types";
 import type { CleanController } from "../../hooks/useCleanup";
-import { isProtectedPath, LEVEL_ORDER, lockText } from "../../lib/clean";
+import { isProtectedPath, lockText } from "../../lib/clean";
 import { formatInt, formatModified, formatSize, pluralize } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { ConfidenceMeter, ReasonList } from "./ConfidenceMeter";
@@ -17,8 +17,8 @@ interface Props {
 
 /** `appId` names the app whose uninstall left the rows (for `why` "uninstall"). */
 export function folderRequest(rows: LeftoverRow[], why: Why, appId?: string): PrepareRequest {
-  const folders = rows.map((r) => ({ path: r.path, level: r.level, reasons: r.reasons }));
-  return appId === undefined ? { kind: "folders", why, folders } : { kind: "folders", why, folders, appId };
+  const ids = rows.map((r) => r.id);
+  return appId === undefined ? { kind: "folders", why, ids } : { kind: "folders", why, ids, appId };
 }
 
 export function contentsOf(rows: LeftoverRow[]): Map<string, string[]> {
@@ -31,12 +31,9 @@ export function LeftoversTab({ ctl, onReview }: Props) {
   const error = useStore(ctl.leftovers, (s) => s.error);
   const [inUseOpen, setInUseOpen] = useState(false);
 
-  const sorted = useMemo(
-    () => [...rows].sort((a, b) => LEVEL_ORDER.indexOf(a.level) - LEVEL_ORDER.indexOf(b.level) || b.size - a.size),
-    [rows],
-  );
-  const main = useMemo(() => sorted.filter((r) => r.level !== "probablyInUse"), [sorted]);
-  const inUse = useMemo(() => sorted.filter((r) => r.level === "probablyInUse"), [sorted]);
+  // the backend lists them most likely first, the biggest first within a level
+  const main = useMemo(() => rows.filter((r) => r.level !== "probablyInUse"), [rows]);
+  const inUse = useMemo(() => rows.filter((r) => r.level === "probablyInUse"), [rows]);
 
   return (
     <div className="clean-panel-inner">

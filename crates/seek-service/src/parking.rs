@@ -145,6 +145,7 @@ impl State {
             match self.with_journal(id, |j| j.since(&saved)) {
                 Since::UpToDate => {}
                 Since::Delta(changes) => {
+                    self.note_deletes(id, &ix, &changes);
                     ix.apply(&changes);
                     self.mark_dirty(id);
                     let count = ix.live_count() as u64;
@@ -261,6 +262,7 @@ impl State {
 
     /// One round of idle housekeeping.
     pub fn idle_tick(&self) {
+        self.snapshot_folders();
         if let Some(after) = self.cfg.idle_unload {
             self.park_idle(after);
             self.fold_parked(FOLD_BYTES);

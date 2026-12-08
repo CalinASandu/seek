@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
-import { afterEach } from "vitest";
+import { afterEach, beforeEach } from "vitest";
 
 // Node 25 ships an experimental global localStorage that shadows jsdom's; use a plain in-memory one.
 class MemoryStorage implements Storage {
@@ -13,10 +13,14 @@ class MemoryStorage implements Storage {
   setItem(k: string, v: string) { this.m.set(k, String(v)); }
 }
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: new MemoryStorage() });
+Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: new MemoryStorage() });
 
+// The app opens on the Overview; the older tests start in Search (the Overview's own tests clear this).
+beforeEach(() => sessionStorage.setItem("seek.view", "search"));
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 // jsdom has no layout: give scroll containers a size so the virtualizer renders rows.

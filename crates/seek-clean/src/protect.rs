@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::model::{Lock, Why};
-use crate::paths::{canon, is_inside};
+use crate::paths::{canon, drive_letter, is_inside};
 
 /// The folder as Windows writes it (real capitalization), for showing and for reading.
 fn known_raw(id: &GUID) -> Option<String> {
@@ -50,6 +50,16 @@ pub struct Places {
     /// Where Windows says Desktop, Documents, Downloads, Pictures, Music, Videos, Saved Games and
     /// Favorites are, which may not be in the profile (`D:\Documents`, a OneDrive move).
     known_dirs: Vec<String>,
+}
+
+/// The system folders `Places` is built from, as written. Where they come from is the caller's
+/// choice: `from_system` asks Windows, `from_trusted` uses the elevated process's trusted roots.
+struct SystemFolders {
+    windows: Option<String>,
+    program_files: Vec<String>,
+    users_root: Option<String>,
+    program_data: Option<String>,
+    common_programs: Option<String>,
 }
 
 /// What Windows says a folder-valued environment variable is, for the variables a program could
@@ -147,24 +157,37 @@ impl Places {
     /// Fails if the Windows folder, Program Files, the users folder, your profile or ProgramData
     /// can't be found: Cleanup must refuse to run rather than run unprotected.
     pub fn from_system() -> Result<Places, String> {
-        let windows = known(&FOLDERID_Windows)
-            .or_else(|| std::env::var("SystemRoot").ok().map(|s| canon(Path::new(&s))))
-            .unwrap_or_default();
-        let program_files = [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86]
-            .into_iter()
-            .filter_map(known)
-            .collect();
-        let app_data = [&FOLDERID_LocalAppData, &FOLDERID_RoamingAppData, &FOLDERID_LocalAppDataLow]
-            .into_iter()
-            .filter_map(known)
-            .collect();
-        let scan_roots = [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_LocalAppData, &FOLDERID_RoamingAppData, &FOLDERID_LocalAppDataLow]
-            .into_iter()
-            .filter_map(known_raw)
-            .map(PathBuf::from)
-            .collect();
-        let start_menus = [&FOLDERID_Programs, &FOLDERID_CommonPrograms].into_iter().filter_map(known_raw).map(PathBuf::from).collect();
-        let common_programs = known_raw(&FOLDERID_CommonPrograms).map(PathBuf::from);
+        Self::build(SystemFolders {
+            windows: known_raw(&FOLDERID_Windows).or_else(|| std::env::var("SystemRoot").ok()),
+            program_files: [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86].into_iter().filter_map(known_raw).collect(),
+            users_root: known_raw(&FOLDERID_UserProfiles),
+            program_data: known_raw(&FOLDERID_ProgramData),
+            common_programs: known_raw(&FOLDERID_CommonPrograms),
+        })
+    }
+
+    /// The elevated process's places: the system folders come straight from the trusted roots
+    /// (`GetWindowsDirectoryW` and HKLM), never from the known-folder calls, which follow the
+    /// environment. The all-users Start Menu is the fixed folder inside the trusted ProgramData.
+    /// The user's own folders (profile, AppData, Desktop and the like) still come from Windows.
+    pub fn from_trusted(t: &crate::elevated::trust::TrustedFolders) -> Result<Places, String> {
+        Self::build(SystemFolders {
+            windows: Some(t.windows_dir.clone()),
+            program_files: std::iter::once(t.program_files.clone()).chain(t.program_files_x86.clone()).collect(),
+            users_root: Some(t.profiles_dir.clone()),
+            program_data: Some(t.program_data.clone()),
+            common_programs: Some(format!(r"{}\Microsoft\Windows\Start Menu\Programs", t.program_data.trim_end_matches('\\'))),
+        })
+    }
+
+    fn build(sys: SystemFolders) -> Result<Places, String> {
+        let windows = sys.windows.map(|s| canon(Path::new(&s))).unwrap_or_default();
+        let program_files = sys.program_files.iter().map(|s| canon(Path::new(s))).collect();
+        let user_data = [&FOLDERID_LocalAppData, &FOLDERID_RoamingAppData, &FOLDERID_LocalAppDataLow];
+        let app_data = user_data.into_iter().filter_map(known).collect();
+        let scan_roots = sys.program_files.iter().cloned().chain(user_data.into_iter().filter_map(known_raw)).map(PathBuf::from).collect();
+        let common_programs = sys.common_programs.map(PathBuf::from);
+        let start_menus = known_raw(&FOLDERID_Programs).map(PathBuf::from).into_iter().chain(common_programs.clone()).collect();
         let known_dirs = [
             &FOLDERID_Desktop,
             &FOLDERID_Documents,
@@ -185,9 +208,9 @@ impl Places {
             known_dirs,
             windows,
             program_files,
-            users_root: known(&FOLDERID_UserProfiles).unwrap_or_default(),
+            users_root: sys.users_root.map(|s| canon(Path::new(&s))).unwrap_or_default(),
             profile: known(&FOLDERID_Profile).unwrap_or_default(),
-            program_data: known(&FOLDERID_ProgramData).unwrap_or_default(),
+            program_data: sys.program_data.map(|s| canon(Path::new(&s))).unwrap_or_default(),
             app_data,
         };
         let missing: Vec<&str> = [
@@ -230,26 +253,6 @@ impl Places {
     /// The all-users Start Menu `Programs` folder, in `canon` form.
     pub fn common_programs_canon(&self) -> Option<String> {
         self.common_programs.as_ref().map(|m| canon(m))
-    }
-
-    /// The Windows folder, in `canon` form.
-    pub fn windows_canon(&self) -> &str {
-        &self.windows
-    }
-
-    /// ProgramData, in `canon` form.
-    pub fn program_data_canon(&self) -> &str {
-        &self.program_data
-    }
-
-    /// The folder the profiles are in, in `canon` form.
-    pub fn users_root_canon(&self) -> &str {
-        &self.users_root
-    }
-
-    /// Program Files and its x86 twin, in `canon` form.
-    pub fn program_files_canon(&self) -> &[String] {
-        &self.program_files
     }
 
     /// Tests only: where the user's and the all-users Start Menu `Programs` folders are.
@@ -497,11 +500,7 @@ pub fn never_listed(places: &Places, canon_path: &str) -> bool {
 /// Only an absolute path on a drive letter (`x:\...`) or a drive root (`x:`) can be removed.
 /// Relative, drive-relative, UNC, `\\?\Volume{}`, GLOBALROOT and device paths all fail closed.
 fn is_supported(p: &str) -> bool {
-    let b = p.as_bytes();
-    b.len() >= 2
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b.len() == 2 || b[2] == b'\\')
+    drive_letter(p).is_some() && matches!(p.as_bytes().get(2), None | Some(b'\\'))
 }
 
 fn is_drive_root(p: &str) -> bool {

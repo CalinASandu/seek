@@ -8,7 +8,7 @@
 //! the removal engine's own rules (not a second set), plus the few rules that only apply here.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::claims::SystemClaims;
 use crate::engine::{Engine, Guard};
 use crate::facts::{AdminAnswer, ClaimCheck, Elevator, FileFacts, RealFacts, Recycler};
-use crate::model::{Candidate, ElevatedJob, ItemOutcome, JobItem, Outcome, Why};
+use crate::model::{ElevatedJob, ItemOutcome, Outcome, ReviewItem, Why};
 use crate::paths::{canon, real_location, target_location};
 use crate::protect::{is_seek_data_file, uninstall_lock, Places};
-use crate::reasons::{ADMIN_SILENT, CHANGED, GONE};
+use crate::reasons::{ADMIN_SILENT, GONE};
 use crate::recycle::ShellRecycler;
 
 pub mod account;
@@ -61,7 +61,7 @@ pub struct ElevatedResult {
     pub stopped_early: Option<String>,
 }
 
-fn left(j: &JobItem, reason: &str) -> ItemOutcome {
+fn left(j: &ReviewItem, reason: &str) -> ItemOutcome {
     ItemOutcome { id: j.id, path: j.path.clone(), size: j.size, outcome: Outcome::Left { reason: reason.into() } }
 }
 
@@ -71,16 +71,16 @@ fn left(j: &JobItem, reason: &str) -> ItemOutcome {
 /// item: what the item is must be one of the things admin removal is for, and it must be where
 /// those live, by the path as written and by where it really is, compared by whole segments.
 /// Those are: a Leftover or Uninstall folder in Program Files, a `.lnk` an uninstall left in the
-/// all-users Start Menu, and one of Seek's own stale files. Also refuses a claimed folder, so
-/// that can be tested alone.
-pub fn check_item(
-    item: &JobItem,
-    places: &Places,
-    claims: &dyn ClaimCheck,
-    live_devices: &HashSet<DeviceId>,
-) -> Result<(), String> {
+/// all-users Start Menu, and one of Seek's own stale files. Whether an app owns the folder is the
+/// shared executor's rule (`Engine::remove_approved`), not asked twice.
+pub fn check_item(item: &ReviewItem, places: &Places, live_devices: &HashSet<DeviceId>) -> Result<(), String> {
     let path = Path::new(&item.path);
     if item.path.split(['\\', '/']).any(|s| s == ".." || s == ".") {
+        return Err(OUTSIDE.into());
+    }
+    // A leftover is a folder and Seek's own stale data is a file (the record is compared with the
+    // disk afterwards, so this is the shape of the item itself).
+    if (item.why == Why::Leftover && !item.is_dir) || (item.why == Why::StaleData && item.is_dir) {
         return Err(OUTSIDE.into());
     }
     let written = canon(path);
@@ -100,9 +100,6 @@ pub fn check_item(
                 && spellings.iter().all(|s| places.in_all_users_start_menu(s) && uninstall_lock(places, s, false).is_none());
             if !in_pf && !menu_link {
                 return Err(OUTSIDE.into());
-            }
-            if in_pf && (claims.is_claimed(path).is_some() || claims.is_claimed(Path::new(&real)).is_some()) {
-                return Err("An app or a running program is using this folder, so it was left in place.".into());
             }
         }
         Why::StaleData => {
@@ -155,8 +152,9 @@ pub struct ElevatedContext {
 }
 
 /// One outcome per job item, in the job's order. Nothing is removed unless the account matches and
-/// the protected list could be read; each item must then pass `check_item`, still match what the
-/// window reviewed (twice: before and after the engine looks), and pass every rule of the engine.
+/// the protected list could be read; each item must then pass `check_item`, still be what the
+/// window approved (stat and file identity), and pass every rule of the engine, all in
+/// `Engine::remove_approved`.
 pub fn process_job(job: &ElevatedJob, ctx: &ElevatedContext) -> ElevatedResult {
     let refuse_all = |why: &str| ElevatedResult { items: job.items.iter().map(|j| left(j, why)).collect(), ..ElevatedResult::default() };
     if let Err(e) = &ctx.account {
@@ -172,40 +170,37 @@ pub fn process_job(job: &ElevatedJob, ctx: &ElevatedContext) -> ElevatedResult {
     }
     let no_devices = HashSet::new();
     let mut results: HashMap<u32, Outcome> = HashMap::new();
-    let mut candidates = Vec::new();
-    let mut by_path: HashMap<String, &JobItem> = HashMap::new();
+    let mut approved = Vec::new();
     let mut seen_paths = HashSet::new();
     for j in &job.items {
-        let outcome = (|| -> Result<(), String> {
+        let verdict = (|| -> Result<(), String> {
             let devices = match (&ctx.devices, j.why) {
                 (Ok(d), _) => d,
                 (Err(e), Why::StaleData) => return Err(e.clone()),
                 (Err(_), _) => &no_devices,
             };
-            check_item(j, &ctx.places, ctx.claims.as_ref(), devices)?;
+            check_item(j, &ctx.places, devices)?;
             if !seen_paths.insert(canon(Path::new(&j.path))) {
                 return Err("The job lists this path twice, so it was left in place.".into());
             }
-            // UAC can sit open for minutes: it must still be what the window reviewed.
-            let now = ctx.facts.stat(Path::new(&j.path)).ok_or(GONE)?;
-            if now.size != j.size || now.modified_ms != j.modified_ms {
-                return Err(CHANGED.into());
-            }
-            candidates.push(match (j.why, now.is_dir) {
-                (Why::StaleData, _) => Candidate::StaleFile { path: PathBuf::from(&j.path) },
-                (Why::Uninstall, false) => Candidate::Shortcut { path: PathBuf::from(&j.path), level: None, reasons: vec![] },
-                (why, _) => Candidate::Folder { path: PathBuf::from(&j.path), why, level: None, reasons: vec![] },
-            });
-            by_path.insert(j.path.clone(), j);
             Ok(())
         })();
-        if let Err(reason) = outcome {
-            results.insert(j.id, Outcome::Left { reason });
+        match verdict {
+            // Duplicates are never an admin job, so a group the job claims has no meaning here.
+            Ok(()) => approved.push(ReviewItem { group: None, ..j.clone() }),
+            Err(reason) => {
+                results.insert(j.id, Outcome::Left { reason });
+            }
         }
     }
+    // UAC can sit open for minutes: each item is checked against the record the window approved
+    // (stat and file identity) by the same code as an ordinary commit, then recycled.
     let mut stopped_early = None;
-    if !candidates.is_empty() {
-        stopped_early = run_engine(ctx, protected, candidates, &by_path, &mut results);
+    if !approved.is_empty() {
+        let engine = Engine::new_elevated(ctx.places.clone(), ctx.recycler.clone(), ctx.facts.clone(), ctx.claims.clone()).with_guard(ctx.guard.clone());
+        let done = engine.remove_approved(approved, protected);
+        results.extend(done.items.into_iter().map(|i| (i.id, i.outcome)));
+        stopped_early = done.stopped_early;
     }
     let items = job
         .items
@@ -218,47 +213,6 @@ pub fn process_job(job: &ElevatedJob, ctx: &ElevatedContext) -> ElevatedResult {
         })
         .collect();
     ElevatedResult { items, note: None, stopped_early }
-}
-
-/// The engine's own prepare and commit, in the mode where admin items are recycled on the spot.
-/// Returns why it stopped early, if it did.
-fn run_engine(
-    ctx: &ElevatedContext,
-    protected: &[String],
-    candidates: Vec<Candidate>,
-    by_path: &HashMap<String, &JobItem>,
-    results: &mut HashMap<u32, Outcome>,
-) -> Option<String> {
-    let engine = Engine::new_elevated(ctx.places.clone(), ctx.recycler.clone(), ctx.facts.clone(), ctx.claims.clone()).with_guard(ctx.guard.clone());
-    let prepared = engine.prepare(candidates, protected);
-    let mut job_id: HashMap<u32, u32> = HashMap::new();
-    let mut ids = Vec::new();
-    for i in &prepared.items {
-        let Some(j) = by_path.get(&i.path) else { continue };
-        job_id.insert(i.id, j.id);
-        // What the engine just read must still be what the window reviewed.
-        if i.size != j.size || i.modified_ms != j.modified_ms {
-            results.insert(j.id, Outcome::Left { reason: CHANGED.into() });
-        } else {
-            ids.push(i.id);
-        }
-    }
-    match engine.commit(&prepared.token, &ids, protected) {
-        Ok(done) => {
-            for item in done.items {
-                if let Some(j) = job_id.get(&item.id) {
-                    results.insert(*j, item.outcome);
-                }
-            }
-            done.stopped_early
-        }
-        Err(e) => {
-            for i in ids {
-                results.insert(job_id[&i], Outcome::Left { reason: e.clone() });
-            }
-            None
-        }
-    }
 }
 
 // ---- the process entry ----------------------------------------------------------------------------
@@ -329,9 +283,7 @@ pub fn run_main(pipe_name: &str, protected: Result<Vec<String>, String>, trusted
 /// and not from the environment.
 fn real_context(job: &ElevatedJob, protected: Result<Vec<String>, String>, trusted: Result<trust::TrustedFolders, String>) -> Result<ElevatedContext, String> {
     let trusted = trusted?;
-    let places = Places::from_system().map_err(|e| format!("The admin step can't run safely on this PC: {e}"))?;
-    // What Windows named must be what HKLM says; otherwise something moved the system folders.
-    trust::check_places(&places, &trusted)?;
+    let places = Places::from_trusted(&trusted).map_err(|e| format!("The admin step can't run safely on this PC: {e}"))?;
     let devices = places
         .seek_data_dir()
         .ok_or_else(|| "Windows didn't say where Seek's data is kept.".to_string())
@@ -368,13 +320,13 @@ pub trait Launcher: Send + Sync {
 }
 
 /// Every item, left in place for one reason.
-fn all_left(items: &[JobItem], reason: &str) -> AdminAnswer {
+fn all_left(items: &[ReviewItem], reason: &str) -> AdminAnswer {
     AdminAnswer { items: items.iter().map(|j| left(j, reason)).collect(), stopped_early: None }
 }
 
 /// One elevated run for `items`: the pipe, one launch, wait, read what came back. Every item gets
 /// an outcome whatever happens.
-pub fn run_elevated(items: &[JobItem], user_sid: &str, window_pid: u32, launcher: &dyn Launcher) -> AdminAnswer {
+pub fn run_elevated(items: &[ReviewItem], user_sid: &str, window_pid: u32, launcher: &dyn Launcher) -> AdminAnswer {
     let prepare_failed = |e: String| all_left(items, &format!("Seek couldn't prepare the admin step ({e}), so this was left in place."));
     if items.len() > MAX_JOB_ITEMS {
         return prepare_failed("too many items for one admin step".into());
@@ -411,7 +363,7 @@ pub fn run_elevated(items: &[JobItem], user_sid: &str, window_pid: u32, launcher
 /// item without an answer is left, with the elevated side's own reason if it gave one. For any
 /// other exit code an item without an answer may have been moved before the process ended, so it
 /// gets the engine's "check the Recycle Bin" outcome and never one that says it was left alone.
-pub fn match_results(sent: &[JobItem], result: Option<&[u8]>, exit_code: u32) -> AdminAnswer {
+pub fn match_results(sent: &[ReviewItem], result: Option<&[u8]>, exit_code: u32) -> AdminAnswer {
     let mut parsed: Option<ElevatedResult> = result.and_then(|b| serde_json::from_slice(b).ok());
     let silent = if exit_code == EXIT_REFUSED as u32 {
         // Nothing was done, so nothing in the reply but its reason counts.
@@ -430,13 +382,13 @@ pub fn match_results(sent: &[JobItem], result: Option<&[u8]>, exit_code: u32) ->
     AdminAnswer { items, stopped_early: parsed.and_then(|r| r.stopped_early) }
 }
 
-/// The real elevator's shape: asks `launcher` for admin once per `run`. Built in `cleanup::UacElevator`.
+/// The real elevator's shape: asks `launcher` for admin once per `run`. Built in `cleanup`.
 pub struct JobElevator {
     pub launcher: Arc<dyn Launcher>,
 }
 
 impl Elevator for JobElevator {
-    fn run(&self, items: &[JobItem]) -> Result<AdminAnswer, String> {
+    fn run(&self, items: &[ReviewItem]) -> Result<AdminAnswer, String> {
         // Nothing has started yet, so a failure here leaves every item in place (not an Err, which
         // the engine reads as "the admin step may have removed some items").
         let sid = match account::current_user_sid() {

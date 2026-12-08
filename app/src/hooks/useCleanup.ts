@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { AppRow, DupCopy, DupGroup, DupScanState, LeftoverRow, OtherPcMatch, SeekApi } from "../api/types";
-import { freeableOf, groupFreeable, isProtectedPath, lockOf, normPath } from "../lib/clean";
+import { groupFreeable, isProtectedPath, lockOf, normPath } from "../lib/clean";
 import { errText } from "../lib/pcs";
 import { createStore, type Store } from "../lib/store";
 
@@ -67,6 +67,15 @@ export interface CleanController {
 }
 
 const lower = normPath;
+
+/** The backend's groups, with the objects the window already holds kept for those that didn't change (so their rows don't re-render). */
+function reuse(held: DupGroup[], found: DupGroup[]): DupGroup[] {
+  const byId = new Map(held.map((g) => [g.id, g]));
+  return found.map((g) => {
+    const old = byId.get(g.id);
+    return old && old.copies.length === g.copies.length && old.freeable === g.freeable ? old : g;
+  });
+}
 
 /** A group can't have all its local copies ticked unless a locked copy stays. */
 export function canTick(group: DupGroup, path: string, ticked: ReadonlySet<string>, prot: readonly string[]): boolean {
@@ -177,11 +186,7 @@ export function createCleanController(api: SeekApi): CleanController {
         if (cur.status === "scanning") return { ...cur, status: "done", current: null };
         return cur.status === "cancelling" ? { ...cur, status: "cancelled", current: null } : cur;
       }
-      const byId = new Map(cur.groups.map((g) => [g.id, g]));
-      const groups = st.found.map((g) => {
-        const old = byId.get(g.id);
-        return old && old.copies.length === g.copies.length && old.freeable === g.freeable ? old : g;
-      });
+      const groups = reuse(cur.groups, st.found);
       return {
         status: st.running
           ? cur.status === "cancelling"
@@ -229,19 +234,14 @@ export function createCleanController(api: SeekApi): CleanController {
     });
   }
 
+  /**
+   * The moved rows are gone. Leftover rows and ticks leave here. Duplicate groups are taken from the
+   * backend, which pruned its results when the commit ran (groups left with nothing to free go, the
+   * suggested keep is worked out again). A group whose only removable copies are on the protected
+   * list is not pruned there, but `visibleGroups` hides it, so the list reads the same.
+   */
   function drop(movedLower: Set<string>) {
-    const prot = protect.get();
-    dup.set((cur) => {
-      let changed = false;
-      const groups = cur.groups.flatMap((g) => {
-        if (!g.copies.some((c) => movedLower.has(lower(c.path)))) return [g];
-        changed = true;
-        const copies = g.copies.filter((c) => !movedLower.has(lower(c.path)));
-        const next = { ...g, copies, freeable: freeableOf(g.size, copies.map((c) => c.lock !== null)) };
-        return groupFreeable(next, prot) > 0 ? [next] : [];
-      });
-      return changed ? { ...cur, groups } : cur;
-    });
+    const touched = dup.get().groups.some((g) => g.copies.some((c) => movedLower.has(lower(c.path))));
     leftovers.set((cur) => {
       const rows = cur.rows.filter((r) => !movedLower.has(lower(r.path)));
       return rows.length === cur.rows.length ? cur : { ...cur, rows };
@@ -254,7 +254,15 @@ export function createCleanController(api: SeekApi): CleanController {
     };
     dupTicks.set(prune);
     leftTicks.set(prune);
-    leaving.set(NO_LEAVING);
+    if (!touched) return void leaving.set(NO_LEAVING);
+    // the rows keep leaving until the groups they belonged to are replaced, so none flashes back
+    const mine = gen;
+    api.cleanScanState().then(
+      (st) => {
+        if (attached && mine === gen) dup.set((cur) => ({ ...cur, groups: reuse(cur.groups, st.found) }));
+      },
+      () => undefined,
+    ).finally(() => leaving.set(NO_LEAVING));
   }
 
   const withTicks = (store: Store<ReadonlySet<string>>, fn: (next: Set<string>) => void) =>

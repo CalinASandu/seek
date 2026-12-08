@@ -121,6 +121,7 @@ pub fn poll_volumes(state: &Arc<State>) {
                 d.error = None;
             });
             state.invalidate();
+            state.note_fill(id, v.total_bytes, v.free_bytes, true);
             bring_online(state, id, &v);
         } else if space_moved(state.device(id).as_ref(), &v) {
             // Free space changes while the drive stays online; keep it current (saved only
@@ -130,6 +131,10 @@ pub fn poll_volumes(state: &Arc<State>) {
                 d.free_bytes = v.free_bytes;
             });
             state.invalidate();
+        }
+        if already {
+            // every 6 h while the drive stays connected (a cheap check on the other polls)
+            state.note_fill(id, v.total_bytes, v.free_bytes, false);
         }
     }
     let gone: Vec<DeviceId> = state
@@ -388,6 +393,7 @@ pub fn start_scan(state: &Arc<State>, id: DeviceId, v: VolumeInfo) {
                     r.skipped,
                     r.checkpoint.is_some()
                 );
+                state.note_replaced(id, &ix);
                 state.replace_index(id, ix);
                 state.mark_dirty(id);
                 state.save_index(id);

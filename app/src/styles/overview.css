@@ -1,0 +1,181 @@
+/* ---- Overview: how the drives fill up and empty over time ---------------------------------------------------
+   Two flat planes, no floating cards. The band on top carries the headline and the drives as tabs; it takes a quiet,
+   solid tint of the selected drive's colour, so the colour says which drive the page is about. The selected tab is cut
+   from the sheet below and joins it, like a folder tab: everything on the sheet (chart, in and out, where it went) is
+   that drive. Neutrals lean a touch warm instead of plain grey. Colour belongs to drives; text stays in label inks. */
+
+@property --ov-tint { syntax: "<color>"; inherits: true; initial-value: #007aff; }
+.ov {
+  --ov-page: light-dark(oklch(0.952 0.006 80), oklch(0.175 0.005 80));
+  --ov-sheet: light-dark(oklch(0.992 0.003 80), oklch(0.222 0.005 80));
+  --surface: var(--ov-sheet); /* chart dots and rings cut out of the sheet colour */
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
+  display: flex; flex-direction: column; background: var(--ov-sheet);
+  transition: --ov-tint 240ms var(--ease);
+}
+.ov-in { max-width: 1080px; width: 100%; margin-inline: auto; padding-inline: 32px; box-sizing: border-box; }
+.ov-empty { align-items: center; justify-content: center; color: var(--muted); gap: 10px; font-size: var(--fs-sm); }
+
+/* ---- the band ---- */
+.ov-band {
+  background: light-dark(color-mix(in oklab, var(--ov-tint) 11%, var(--ov-page)), color-mix(in oklab, var(--ov-tint) 15%, var(--ov-page)));
+  border-bottom: 0.5px solid var(--border);
+  flex: none; padding-top: 30px; position: relative; isolation: isolate; overflow: hidden;
+}
+.ov-band > :not(.ov-ridge) { position: relative; z-index: 1; }
+/* the selected drive's own curve, across the band: low, faint, in its colour */
+.ov-ridge {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 72%; width: 100%; z-index: 0; pointer-events: none;
+  animation: ov-ridge-in 320ms var(--ease-out) both;
+}
+@keyframes ov-ridge-in { from { opacity: 0; } }
+.ov[data-ready="false"] .ov-band { min-height: 198px; } /* holds the band's height until the drives arrive */
+.ov-head { display: flex; flex-direction: column; gap: 8px; }
+.ov-date { margin: 0; font-size: var(--fs-sm); color: var(--muted); }
+.ov-headline {
+  margin: 0; max-width: 24em; text-wrap: balance;
+  font: 700 30px/1.16 var(--font-display); letter-spacing: -0.026em; color: var(--text);
+}
+.ov-facts { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; font-size: var(--fs-sm); color: var(--muted); }
+.ov-facts strong { color: var(--text-2); font-weight: 600; }
+.ov-facts > span { display: inline-flex; align-items: center; gap: 3px; }
+.ov-up, .ov-down { font-variant-numeric: tabular-nums; color: var(--text-2); }
+.ov-facts .ov-up svg { color: var(--warning); }
+.ov-facts .ov-down svg { color: var(--success); }
+
+/* drives as tabs, the chart's legend too */
+.ov-tabs { display: flex; gap: 2px; margin-top: 22px; margin-bottom: -0.5px; overflow-x: auto; scrollbar-width: none; }
+.ov-tab {
+  flex: 1 1 0; min-width: 150px; max-width: 250px; display: flex; flex-direction: column; gap: 7px;
+  padding: 11px 14px 13px; text-align: left; border-radius: 10px 10px 0 0; color: var(--text-2);
+  border: 0.5px solid transparent; border-bottom: 0;
+  transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+.ov-tab { position: relative; background: color-mix(in oklab, var(--ov-sheet) 32%, transparent); }
+.ov-tab:hover { background: color-mix(in oklab, var(--ov-sheet) 62%, transparent); }
+.ov-tab:active { background: color-mix(in oklab, var(--ov-sheet) 80%, transparent); }
+.ov-tab:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ov-tab.is-on {
+  background: var(--ov-sheet); border-color: var(--border); color: var(--text);
+  box-shadow: 0 -8px 20px -12px color-mix(in oklab, var(--drive) 45%, transparent);
+}
+/* a thin rule of the drive's colour along the selected tab's top edge */
+.ov-tab.is-on::before { content: ""; position: absolute; top: -0.5px; left: 12px; right: 12px; height: 2px; border-radius: 0 0 2px 2px; background: var(--drive); }
+.ov-tab-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.ov-tab-name { font-weight: 600; font-size: var(--fs-sm); letter-spacing: var(--tr-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-tab-name::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: var(--drive); vertical-align: 0.5px; }
+.ov-tab-pct { flex: none; font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; }
+.ov-tab-meter { display: block; height: 3px; border-radius: 2px; background: color-mix(in oklab, var(--text) 9%, transparent); overflow: hidden; }
+.ov-tab-meter > span { display: block; height: 100%; border-radius: inherit; background: var(--drive); }
+.ov-tab-sub { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---- the sheet ---- */
+.ov-sheet { display: flex; flex-direction: column; padding: 22px 0 40px; }
+.ov-sec { min-width: 0; }
+.ov-sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 6px; }
+.ov-sec-title { margin: 0; font: 650 var(--fs-md)/1.3 var(--font-display); letter-spacing: var(--tr-md); color: var(--text); }
+.ov-sec-sub { margin: 2px 0 10px; font-size: var(--fs-xs); color: var(--muted); display: flex; align-items: center; flex-wrap: wrap; }
+.ov-sec-head .ov-sec-sub { margin-bottom: 0; }
+.ov-legend-dash { display: inline-block; width: 16px; height: 0; margin-right: 6px; border-top: 2px dotted var(--faint); vertical-align: middle; }
+.ov-chart-wait { height: 340px; }
+
+/* the lists under the chart: two columns, split by a hairline, no boxes */
+.ov-cols {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 56px;
+  margin-top: 28px; padding-top: 24px; position: relative;
+}
+.ov-cols::before { content: ""; position: absolute; top: 0; left: 32px; right: 32px; border-top: 0.5px solid var(--border-strong); }
+@media (max-width: 860px) { .ov-cols { grid-template-columns: 1fr; gap: 28px; } }
+.ov-none { margin: 14px 0 8px; color: var(--faint); font-size: var(--fs-sm); }
+.ov-foot { margin: 8px 0 0; color: var(--faint); font-size: var(--fs-2xs); }
+
+/* free up space: one row of actions at the foot, on the page tone */
+.ov-free {
+  display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 24px; align-items: start;
+  margin-top: 32px; padding: 18px 20px; border-radius: var(--r-lg);
+  width: calc(100% - 24px); max-width: 1056px; /* the tone sits 12px outside the text edges */
+  background: color-mix(in oklab, var(--ov-page) 60%, var(--ov-sheet));
+}
+.ov-free .ov-list { flex-direction: row; flex-wrap: wrap; margin: 0; gap: 4px; }
+.ov-free .ov-list > li { flex: 1 1 200px; min-width: 0; display: flex; }
+.ov-free .ov-row { align-items: center; }
+.ov-free .ov-row-path { white-space: normal; }
+@media (max-width: 860px) { .ov-free { grid-template-columns: 1fr; gap: 8px; } }
+
+/* rows */
+.ov-list { list-style: none; margin: 0 -8px; padding: 0; display: flex; flex-direction: column; }
+.ov-row { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 5px 8px; border-radius: var(--r-md); text-align: left; color: var(--text); transition: background-color 150ms var(--ease); }
+button.ov-row:hover { background: var(--hover); }
+button.ov-row:active { background: var(--pressed); }
+button.ov-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ov-row-icon { flex: none; color: var(--muted); }
+.ov-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.ov-row-name { font-size: var(--fs-sm); font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: var(--tr-sm); }
+.ov-row-path { font-size: var(--fs-2xs); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-row-val { flex: none; font-size: var(--fs-sm); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.ov-row-go { flex: none; color: var(--faint); margin-left: -4px; }
+button.ov-row:hover .ov-row-go { color: var(--muted); }
+.ov-row.is-soon { opacity: 0.6; }
+.ov-spark { flex: none; }
+.ov-spark path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---- time chart ---- */
+.tc { position: relative; width: 100%; user-select: none; }
+.tc-svg { display: block; overflow: visible; touch-action: none; }
+.tc-grid { stroke: var(--border); stroke-width: 1; shape-rendering: crispEdges; }
+.tc-grid.is-full { stroke: var(--border-strong); stroke-dasharray: 3 3; }
+.tc-axis { fill: var(--faint); font-size: 10.5px; font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
+.tc-base { stroke: var(--border-strong); stroke-width: 1; shape-rendering: crispEdges; }
+
+.tc-stroke { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.5; transition: opacity 200ms var(--ease), stroke-width 200ms var(--ease); }
+.tc-stroke.is-rebuilt { stroke-dasharray: 0.5 4; stroke-width: 2; }
+.tc-line.is-focus .tc-stroke { opacity: 1; stroke-width: 2.25; }
+.tc-line.is-focus .tc-stroke.is-rebuilt { stroke-width: 2.5; opacity: 0.8; }
+.tc-line { cursor: pointer; }
+.tc-line:not(.is-focus):hover .tc-stroke { opacity: 0.85; }
+.tc-hit { fill: none; stroke: transparent; stroke-width: 14; }
+.tc-area { pointer-events: none; transition: opacity 300ms var(--ease); }
+
+/* the lines draw in when the range changes: it shows the new span, so it stays short */
+.tc-reveal { transform-box: fill-box; transform-origin: left; animation: tc-reveal 420ms cubic-bezier(0.25, 1, 0.5, 1) both; }
+@keyframes tc-reveal { from { transform: scaleX(0); } }
+
+.tc-dot { fill: currentColor; stroke: var(--surface); stroke-width: 2; }
+.tc-now:not(.is-focus) .tc-dot { opacity: 0.7; }
+
+.tc-label { fill: var(--muted); font-size: var(--fs-xs); font-weight: 550; cursor: pointer; transition: fill var(--t); }
+.tc-label.is-focus { fill: var(--text); font-weight: 650; }
+.tc-label-mark { font-size: 9px; }
+
+.tc-bar path { transition: opacity 150ms var(--ease); }
+.tc-bar-in { fill: currentColor; opacity: 0.85; }
+.tc-bar-out { fill: var(--chart-rest); }
+.tc-bar.is-rebuilt .tc-bar-in { opacity: 0.4; }
+.tc-svg:hover .tc-bar:not(.is-on) path { opacity: 0.45; }
+.tc-bar.is-on .tc-bar-in { opacity: 1; }
+
+.tc-cross line { stroke: var(--text); stroke-opacity: 0.25; stroke-width: 1; shape-rendering: crispEdges; }
+.tc-cross circle { fill: currentColor; stroke: var(--surface); stroke-width: 2; }
+
+.tc-tip {
+  position: absolute; top: 6px; transform: translateX(14px); pointer-events: none; z-index: 2; min-width: 200px;
+  padding: 9px 11px; border-radius: var(--r-md); background: var(--surface-solid);
+  box-shadow: var(--shadow-menu); font-size: var(--fs-xs); display: flex; flex-direction: column; gap: 5px;
+}
+.tc-tip.is-left { transform: translateX(calc(-100% - 14px)); }
+.tc-tip-date { font-weight: 650; color: var(--text); }
+.tc-tip-note { font-weight: 500; color: var(--faint); }
+.tc-tip-row { display: flex; align-items: center; gap: 7px; color: var(--muted); }
+.tc-tip-row.is-focus { color: var(--text); }
+.tc-tip-swatch { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.tc-tip-name { flex: 1; }
+.tc-tip-val { font-variant-numeric: tabular-nums; font-weight: 600; }
+.tc-tip-pct { color: var(--faint); font-weight: 500; margin-left: 4px; }
+.tc-bars-title { fill: var(--muted); font-size: var(--fs-2xs); font-weight: 600; letter-spacing: 0.01em; }
+.tc-tip-flow-name { color: var(--text-2); font-weight: 600; }
+.tc-tip-flow { display: flex; justify-content: space-between; gap: 12px; padding-top: 5px; margin-top: 1px; border-top: 0.5px solid var(--border-strong); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tc-reveal, .ov-ridge { animation: none !important; }
+  .ov, .ov-tab { transition: none; }
+}

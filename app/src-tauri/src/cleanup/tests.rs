@@ -90,7 +90,7 @@ fn types(seen: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
 /// A recycler for tests that must never recycle anything.
 struct NeverRecycles;
 impl Recycler for NeverRecycles {
-    fn recycle(&self, _: &[PathBuf]) -> Vec<Result<String, String>> {
+    fn recycle(&self, _: &Path) -> Result<String, String> {
         panic!("this test must never reach the Recycle Bin");
     }
 }
@@ -102,8 +102,8 @@ fn fake_places() -> Places {
 fn idle_core() -> Arc<Core> {
     let places = fake_places();
     let facts: Arc<dyn FileFacts> = Arc::new(RealFacts);
-    let engine = Engine::new(places.clone(), Arc::new(NeverRecycles), None, facts.clone(), Arc::new(ClaimsEveryFolder));
-    Arc::new(Core { engine, places, facts, claims: None })
+    let engine = Engine::new(places.clone(), Arc::new(NeverRecycles), None, facts, Arc::new(ClaimsEveryFolder));
+    Arc::new(Core { engine, places, claims: None })
 }
 
 fn state_with(core: Arc<Core>) -> CleanState {
@@ -121,12 +121,14 @@ fn state_with(core: Arc<Core>) -> CleanState {
 
 fn group(size: u64, paths: &[&str]) -> DupGroup {
     DupGroup {
+        scan: 0,
         id: 1,
         name: String::new(),
         size,
         copies: paths
             .iter()
-            .map(|p| DupCopy { path: p.to_string(), device_id: id(1).to_string(), size, modified: 0, lock: None, suggested_keep: false })
+            .enumerate()
+            .map(|(i, p)| DupCopy { id: i as u32, path: p.to_string(), device_id: id(1).to_string(), size, modified: 0, lock: None, suggested_keep: false })
             .collect(),
         freeable: size,
     }
@@ -178,21 +180,25 @@ fn linked_files_show_only_next_to_a_confirmed_group_with_the_same_name_and_size(
     assert!(other_pc_matches(&linked, &[]).is_empty());
 }
 
+fn copy_on(path: &str, dev: &str) -> DupCopy {
+    DupCopy { id: 0, path: path.into(), device_id: dev.into(), size: 1, modified: 0, lock: None, suggested_keep: false }
+}
+
 #[test]
 fn prepare_request_with_a_linked_device_becomes_a_refused_candidate() {
-    let file = |path: &str, dev: u128| ReqFile { path: path.into(), device_id: id(dev).to_string() };
-    let req = vec![vec![file("C:\\a\\x.bin", 1), file("D:\\b\\x.bin", 2), file("C:\\Users\\x\\x.bin", 9), file("Q:\\mystery.bin", 55)]];
-    let cands = candidates_from_request(req, &owners());
+    let file = |path: &str, dev: u128| copy_on(path, &id(dev).to_string());
+    let req = vec![vec![file(r"C:\a\x.bin", 1), file(r"D:\b\x.bin", 2), file(r"C:\Users\x\x.bin", 9), file(r"Q:\mystery.bin", 55)]];
+    let cands = candidates_from_copies(req, &owners());
     assert_eq!(
         cands,
         vec![
-            Candidate::Duplicates { copies: vec![PathBuf::from("C:\\a\\x.bin"), PathBuf::from("D:\\b\\x.bin")] },
-            Candidate::LinkedPc { path: "C:\\Users\\x\\x.bin".into() },
-            Candidate::LinkedPc { path: "Q:\\mystery.bin".into() },
+            Candidate::Duplicates { copies: vec![PathBuf::from(r"C:\a\x.bin"), PathBuf::from(r"D:\b\x.bin")] },
+            Candidate::LinkedPc { path: r"C:\Users\x\x.bin".into() },
+            Candidate::LinkedPc { path: r"Q:\mystery.bin".into() },
         ]
     );
-    let bad = candidates_from_request(vec![vec![ReqFile { path: "C:\\z.bin".into(), device_id: "nope".into() }]], &owners());
-    assert_eq!(bad, vec![Candidate::LinkedPc { path: "C:\\z.bin".into() }]);
+    let bad = candidates_from_copies(vec![vec![copy_on(r"C:\z.bin", "nope")]], &owners());
+    assert_eq!(bad, vec![Candidate::LinkedPc { path: r"C:\z.bin".into() }]);
 
     // and the engine refuses it, whatever else is chosen
     let engine = Engine::new(fake_places(), Arc::new(NeverRecycles), None, Arc::new(RealFacts), Arc::new(ClaimsEveryFolder));
@@ -207,22 +213,36 @@ fn prepare_request_with_a_linked_device_becomes_a_refused_candidate() {
 }
 
 #[test]
-fn the_json_the_window_sends_is_read_and_turned_into_local_and_linked_candidates() {
-    let one = id(1).to_string();
-    let nine = id(9).to_string();
-    let json = format!(
-        r#"{{"kind":"duplicates","groups":[[{{"path":"C:\\a\\x.bin","deviceId":"{one}"}},{{"path":"C:\\Users\\x\\x.bin","deviceId":"{nine}"}},{{"path":"D:\\b\\x.bin","deviceId":"{one}"}}]]}}"#
-    );
-    let req: PrepareRequest = serde_json::from_str(&json).unwrap();
-    let PrepareRequest::Duplicates { groups } = req else { panic!("not a duplicates request") };
-    let cands = candidates_from_request(groups, &owners());
+fn the_json_the_window_sends_is_resolved_against_the_scans_kept_groups() {
+    let (one, nine) = (id(1).to_string(), id(9).to_string());
+    let shared = Shared::default();
+    let (gen, _) = shared.begin().unwrap();
+    let copy = |id: u32, path: &str, dev: &str| DupCopy { id, ..copy_on(path, dev) };
+    let kept = DupGroup {
+        copies: vec![copy(0, r"C:\a\x.bin", &one), copy(1, r"C:\Users\x\x.bin", &nine), copy(2, r"D:\b\x.bin", &one)],
+        ..group(1, &[])
+    };
+    shared.on_event(gen, ScanEvent::Group(kept), &*quiet());
+    let ask = |scan: u64, group: u32, copies: &str| {
+        let json = format!(r#"{{"kind":"duplicates","scan":{scan},"groups":[{{"group":{group},"copies":{copies}}}]}}"#);
+        let PrepareRequest::Duplicates { scan, groups } = serde_json::from_str(&json).unwrap() else { panic!("not a duplicates request") };
+        shared.resolve(scan, &groups)
+    };
+    let cands = candidates_from_copies(ask(gen, 1, "[0,1,2]").unwrap(), &owners());
     assert_eq!(
         cands,
         vec![
-            Candidate::Duplicates { copies: vec![PathBuf::from("C:\\a\\x.bin"), PathBuf::from("D:\\b\\x.bin")] },
-            Candidate::LinkedPc { path: "C:\\Users\\x\\x.bin".into() },
+            Candidate::Duplicates { copies: vec![PathBuf::from(r"C:\a\x.bin"), PathBuf::from(r"D:\b\x.bin")] },
+            Candidate::LinkedPc { path: r"C:\Users\x\x.bin".into() },
         ]
     );
+    // What the scan did not keep is refused, never taken from the request: another scan, a group or a copy it has not got.
+    assert!(ask(gen + 1, 1, "[0,1,2]").is_err());
+    assert!(ask(gen, 2, "[0]").is_err());
+    assert!(ask(gen, 1, "[0,3]").is_err());
+    shared.finish(gen, &*quiet());
+    shared.drop_results();
+    assert!(ask(gen, 1, "[0]").is_err(), "results the backend let go of are gone");
 }
 
 fn stale(path: &str) -> StaleFile {
@@ -231,6 +251,7 @@ fn stale(path: &str) -> StaleFile {
 
 fn folder_row(path: &str, level: Level) -> LeftoverRow {
     LeftoverRow {
+        id: 0,
         path: path.to_string(),
         parent: String::new(),
         size: 1,
@@ -244,17 +265,15 @@ fn folder_row(path: &str, level: Level) -> LeftoverRow {
 
 #[test]
 fn leftover_and_stale_requests_are_read_as_the_window_sends_them() {
-    // The shapes `folderRequest` (LeftoversTab) and the `stale` kind of `PrepareRequest` send.
-    let folders = r#"{"kind":"folders","why":"leftover","folders":[{"path":"C:\\x","level":"likely","reasons":[{"text":"t","points":3}]},{"path":"C:\\y","level":null,"reasons":[]}]}"#;
-    let PrepareRequest::Folders { why, folders, app_id } = serde_json::from_str(folders).unwrap() else { panic!("not folders") };
+    // The shapes `folderRequest` (LeftoversTab) and the `stale` kind of `PrepareRequest` send: ids only.
+    let folders = r#"{"kind":"folders","why":"leftover","ids":[4,9]}"#;
+    let PrepareRequest::Folders { why, ids, app_id } = serde_json::from_str(folders).unwrap() else { panic!("not folders") };
     assert_eq!(why, Why::Leftover);
     assert_eq!(app_id, None, "a leftovers request names no app");
-    assert_eq!(folders.len(), 2);
-    // The window's own level and reasons are not read: they come from the list Seek made.
-    assert_eq!(folders[0].path, r"C:\x");
-    let stale = r#"{"kind":"stale","files":["C:\\ProgramData\\Seek\\indexes\\a.seekidx"]}"#;
-    let PrepareRequest::Stale { files } = serde_json::from_str(stale).unwrap() else { panic!("not stale") };
-    assert_eq!(files, vec![r"C:\ProgramData\Seek\indexes\a.seekidx".to_string()]);
+    assert_eq!(ids, vec![4, 9]);
+    let stale = r#"{"kind":"stale","ids":[7]}"#;
+    let PrepareRequest::Stale { ids } = serde_json::from_str(stale).unwrap() else { panic!("not stale") };
+    assert_eq!(ids, vec![7]);
     assert!(serde_json::from_str::<PrepareRequest>(r#"{"kind":"nonsense"}"#).is_err());
 }
 
@@ -287,29 +306,39 @@ fn stale_data_rows_join_the_list_needing_admin() {
 }
 
 #[test]
-fn folder_and_stale_requests_become_candidates() {
-    let f = |path: &str| ReqFolder { path: path.into() };
+fn a_listing_keeps_the_candidate_each_row_stands_for_and_a_request_gets_only_those() {
     let listed = [stale(r"C:\ProgramData\Seek\indexes\old.seekidx")];
-    let shown = listing_of(&[folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely)]);
-    let cands = folder_candidates(
-        Why::Leftover,
-        vec![f(r"C:\Users\me\AppData\Local\Old"), f(r"c:\programdata\seek\INDEXES\old.seekidx"), f(r"C:\Users\me\AppData\Local\backup.log")],
-        &listed,
-        &shown,
-    )
-    .unwrap();
-    assert_eq!(cands.len(), 3);
+    let mut rows = vec![
+        folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely),
+        stale_row(&listed[0]),
+        // A folder that merely looks like a log file, and that the service does not list, stays a folder.
+        folder_row(r"C:\Users\me\AppData\Local\backup.log", Level::NotSure),
+    ];
+    let shown = listing_of(&mut rows, Why::Leftover, &listed);
+    let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
+    assert!(ids.iter().all(|i| *i != 0) && ids[0] != ids[1], "{ids:?}");
+    let none = HashMap::new();
+    let cands = resolve_rows(Why::Leftover, None, &ids, &shown, &none).unwrap();
     assert!(matches!(&cands[0], Candidate::Folder { why: Why::Leftover, level: Some(Level::Likely), .. }));
     assert!(matches!(&cands[1], Candidate::StaleFile { .. }));
-    // A folder that merely looks like a log file, and that the service does not list, stays a folder.
     assert!(matches!(&cands[2], Candidate::Folder { .. }));
     // Only leftover folders are removed this way.
-    assert!(folder_candidates(Why::Duplicate, vec![f(r"C:\x")], &[], &shown).is_err());
-    assert!(folder_candidates(Why::StaleData, vec![f(r"C:\x")], &[], &shown).is_err());
-    // A stale request keeps only what the service still calls stale.
-    let wanted = vec![r"C:\ProgramData\Seek\indexes\old.seekidx".to_string(), r"C:\ProgramData\Seek\indexes\live.seekidx".to_string()];
-    let cands = stale_candidates(wanted, &listed);
-    assert_eq!(cands, vec![Candidate::StaleFile { path: PathBuf::from(r"C:\ProgramData\Seek\indexes\old.seekidx") }]);
+    assert!(resolve_rows(Why::Duplicate, None, &ids, &shown, &none).is_err());
+    assert!(resolve_rows(Why::StaleData, None, &ids, &shown, &none).is_err());
+    // A stale file the service no longer lists is left out when it is asked again; the rest is untouched.
+    assert_eq!(still_stale(cands.clone(), &listed), cands);
+    let left = still_stale(cands, &[]);
+    assert_eq!(left.len(), 3, "nothing drops out of the review unseen");
+    assert!(left.iter().all(|c| matches!(c, Candidate::Folder { .. })));
+    // and the engine shows it as a locked row
+    let engine = Engine::new(fake_places(), Arc::new(NeverRecycles), None, Arc::new(RealFacts), Arc::new(ClaimsEveryFolder));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("old.seekidx");
+    std::fs::write(&file, b"x").unwrap();
+    let kept = still_stale(vec![Candidate::StaleFile { path: file.clone() }], &[]);
+    let prepared = engine.prepare(kept, &[]);
+    assert_eq!(prepared.items.len(), 1, "it is still in the review");
+    assert!(prepared.items[0].lock.is_some(), "{:?}", prepared.items[0]);
 }
 
 /// Claims nothing, so the engine's own rules are what these tests see.
@@ -340,22 +369,18 @@ fn leftover_rows_go_through_the_engines_rules_and_admin_rows_are_left_without_an
     let facts: Arc<dyn FileFacts> = Arc::new(DiskOnly);
     let engine = Engine::new(places, Arc::new(NeverRecycles), None, facts, Arc::new(ClaimsNothing));
 
-    let tab = |p: String| ReqFolder { path: p };
     let shown_row = |p: String| LeftoverRow {
         reasons: vec![Reason { text: "Empty, or nothing left but empty folders".into(), points: 4 }],
         ..folder_row(&p, Level::VeryLikely)
     };
-    let shown = listing_of(&[shown_row(s("pf/Old Vendor")), shown_row(s("users/me/appdata/Old App"))]);
     let listed = [stale(&stale_file.to_string_lossy())];
-    let mut cands = folder_candidates(
-        Why::Leftover,
-        vec![tab(s("pf/Old Vendor")), tab(s("users/me/appdata/Old App")), tab(stale_file.to_string_lossy().into_owned())],
-        &listed,
-        &shown,
-    )
-    .unwrap();
+    let mut rows = vec![shown_row(s("pf/Old Vendor")), shown_row(s("users/me/appdata/Old App")), stale_row(&listed[0])];
+    let shown = listing_of(&mut rows, Why::Leftover, &listed);
+    let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
+    let none = HashMap::new();
+    let mut cands = resolve_rows(Why::Leftover, None, &ids, &shown, &none).unwrap();
     // A stale-data row asked for through the `stale` kind reaches the engine the same way.
-    cands.extend(stale_candidates(vec![stale_file.to_string_lossy().into_owned()], &listed));
+    cands.extend(resolve_rows(Why::Leftover, None, &ids[2..], &shown, &none).unwrap());
     let prepared = engine.prepare(cands, &[]);
     assert_eq!(prepared.items.len(), 4);
 
@@ -837,12 +862,14 @@ fn a_running_scan_keeps_its_results_and_reviews_while_hidden() {
 
 fn found_group(s: &Shared, gen: u64, id_: u32, size: u64, copies: &[(&str, i64, Option<Lock>)]) {
     let g = DupGroup {
+        scan: 0,
         id: id_,
         name: "x".into(),
         size,
         copies: copies
             .iter()
-            .map(|(p, m, l)| DupCopy { path: p.to_string(), device_id: "d".into(), size, modified: *m, lock: *l, suggested_keep: false })
+            .enumerate()
+            .map(|(i, (p, m, l))| DupCopy { id: i as u32, path: p.to_string(), device_id: "d".into(), size, modified: *m, lock: *l, suggested_keep: false })
             .collect(),
         freeable: size,
     };
@@ -876,15 +903,9 @@ fn pruning_drops_moved_copies_and_groups_that_are_no_longer_groups() {
 /// Deletes the file it is given (temp files only) and reports a bin location, like the engine tests' fake.
 struct DeletesTempFiles;
 impl Recycler for DeletesTempFiles {
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>> {
-        paths
-            .iter()
-            .enumerate()
-            .map(|(n, p)| {
-                std::fs::remove_file(p).map_err(|e| e.to_string())?;
-                Ok(format!("C:\\$Recycle.Bin\\S\\$R{n}"))
-            })
-            .collect()
+    fn recycle(&self, p: &Path) -> Result<String, String> {
+        std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        Ok("C:\\$Recycle.Bin\\S\\$R0".to_string())
     }
 }
 
@@ -900,7 +921,7 @@ impl FileFacts for DiskOnly {
     fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(p)
     }
-    fn recycle_block(&self, _: &Path, _: u64) -> Option<Lock> {
+    fn recycle_block(&self, _: &Path, _: Option<usize>, _: u64) -> Option<Lock> {
         None
     }
 }
@@ -915,8 +936,8 @@ fn after_a_commit_the_scan_state_no_longer_lists_what_was_moved() {
     }
     let places = Places::for_tests(&s("win"), &[&s("pf")], &s("users"), &s("users/me"), &s("pd"), &[&s("users/me/appdata")]);
     let facts: Arc<dyn FileFacts> = Arc::new(DiskOnly);
-    let engine = Engine::new(places.clone(), Arc::new(DeletesTempFiles), None, facts.clone(), Arc::new(ClaimsEveryFolder));
-    let state = state_with(Arc::new(Core { engine, places, facts, claims: None }));
+    let engine = Engine::new(places.clone(), Arc::new(DeletesTempFiles), None, facts, Arc::new(ClaimsEveryFolder));
+    let state = state_with(Arc::new(Core { engine, places, claims: None }));
     let core = state.core().unwrap();
     let names = ["a.bin", "b.bin", "c.bin"];
     let paths: Vec<PathBuf> = names.iter().map(|n| b.join("users/me/docs").join(n)).collect();
@@ -973,55 +994,60 @@ fn the_claims_snapshot_goes_with_the_results_when_the_window_stays_hidden() {
 
 #[test]
 fn an_uninstall_request_names_its_app_and_becomes_folders_and_shortcuts() {
-    let json = r#"{"kind":"folders","why":"uninstall","appId":"HKLM64\\{A}","folders":[{"path":"D:\\Apps\\Acme","level":"likely","reasons":[]},{"path":"C:\\Menu\\Acme.LNK","level":null,"reasons":[]}]}"#;
-    let PrepareRequest::Folders { why, folders, app_id } = serde_json::from_str(json).unwrap() else { panic!("not folders") };
+    let json = r#"{"kind":"folders","why":"uninstall","appId":"HKLM64\\{A}","ids":[1,2]}"#;
+    let PrepareRequest::Folders { why, app_id, .. } = serde_json::from_str(json).unwrap() else { panic!("not folders") };
     assert_eq!((why, app_id.as_deref()), (Why::Uninstall, Some(r"HKLM64\{A}")));
     // A service that calls the same name stale changes nothing: an uninstall never makes a StaleFile.
     let stale = [stale(r"D:\Apps\Acme")];
-    let shown = listing_of(&[folder_row(r"D:\Apps\Acme", Level::Likely)]);
-    let cands = folder_candidates(why, folders, &stale, &shown).unwrap();
+    let mut rows = [folder_row(r"D:\Apps\Acme", Level::Likely), folder_row(r"C:\Menu\Acme.LNK", Level::NotSure)];
+    let lists = uninstall_lists(r"HKLM64\{A}", &mut rows, &stale);
+    let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
+    let cands = resolve_rows(why, app_id.as_deref(), &ids, &Listing::new(), &lists).unwrap();
     assert!(matches!(&cands[0], Candidate::Folder { why: Why::Uninstall, level: Some(Level::Likely), .. }), "{:?}", cands[0]);
     assert!(matches!(&cands[1], Candidate::Shortcut { .. }), "{:?}", cands[1]);
 }
 
-fn uninstall_lists(app: &str, rows: &[LeftoverRow]) -> HashMap<String, Listing> {
-    HashMap::from([(app.to_string(), listing_of(rows))])
+fn uninstall_lists(app: &str, rows: &mut [LeftoverRow], stale: &[StaleFile]) -> HashMap<String, Listing> {
+    HashMap::from([(app.to_string(), listing_of(rows, Why::Uninstall, stale))])
 }
 
 #[test]
-fn an_uninstall_path_not_in_the_last_list_for_that_app_is_refused() {
-    let shown = [folder_row(r"D:\Apps\Acme", Level::VeryLikely), folder_row(r"C:\Menu\Acme.lnk", Level::Likely)];
-    let lists = uninstall_lists("app-a", &shown);
-    let leftovers = listing_of(&[folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely)]);
-    let ask = |app: Option<&str>, paths: &[&str]| check_folder_request(Why::Uninstall, app, paths.iter().copied(), &leftovers, &lists);
-    // What the list showed, however spelled.
-    assert!(ask(Some("app-a"), &[r"d:\apps\ACME", r"C:\Menu\Acme.lnk"]).is_ok());
-    // The user's own folders, anything else, even next to what was shown.
-    for p in [r"C:\Users\me\Documents", r"C:\Users\me", r"D:\Apps", r"D:\Apps\Acme\Sub", r"C:\Windows\System32"] {
-        assert!(ask(Some("app-a"), &[r"D:\Apps\Acme", p]).is_err(), "{p}");
-    }
+fn an_uninstall_row_not_in_the_last_list_for_that_app_is_refused() {
+    let mut shown = [folder_row(r"D:\Apps\Acme", Level::VeryLikely), folder_row(r"C:\Menu\Acme.lnk", Level::Likely)];
+    let lists = uninstall_lists("app-a", &mut shown, &[]);
+    let mut left = [folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely)];
+    let leftovers = listing_of(&mut left, Why::Leftover, &[]);
+    let (acme, menu, old) = (shown[0].id, shown[1].id, left[0].id);
+    let ask = |app: Option<&str>, ids: &[u32]| resolve_rows(Why::Uninstall, app, ids, &leftovers, &lists);
+    // What the list showed.
+    assert!(ask(Some("app-a"), &[acme, menu]).is_ok());
+    // Anything else, even next to what was shown: an id the list never gave.
+    assert!(ask(Some("app-a"), &[acme, menu + 1000]).is_err());
     // Another app's list doesn't vouch, an app never listed has nothing, and a request without an app gets nothing.
-    assert!(ask(Some("app-b"), &[r"D:\Apps\Acme"]).is_err());
-    assert!(ask(None, &[r"D:\Apps\Acme"]).is_err());
+    assert!(ask(Some("app-b"), &[acme]).is_err());
+    assert!(ask(None, &[acme]).is_err());
     // The Leftovers list doesn't vouch for an uninstall, nor the reverse.
-    assert!(ask(Some("app-a"), &[r"C:\Users\me\AppData\Local\Old"]).is_err());
-    assert!(check_folder_request(Why::Leftover, None, [r"D:\Apps\Acme"], &leftovers, &lists).is_err());
-    assert!(check_folder_request(Why::Leftover, None, [r"C:\Users\me\AppData\Local\Old"], &leftovers, &lists).is_ok());
+    assert!(ask(Some("app-a"), &[old]).is_err());
+    assert!(resolve_rows(Why::Leftover, None, &[acme], &leftovers, &lists).is_err());
+    assert!(resolve_rows(Why::Leftover, None, &[old], &leftovers, &lists).is_ok());
 }
 
 #[test]
-fn a_leftover_path_not_in_the_last_list_is_refused() {
-    let shown = vec![folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely), stale_row(&stale(r"C:\ProgramData\Seek\indexes\a.seekidx"))];
-    let listed = listing_of(&shown);
-    // What was shown is accepted, however it is spelled.
-    assert!(check_listed([r"c:\users\ME\appdata\local\old", r"C:\ProgramData\Seek\indexes\A.SEEKIDX"], &listed).is_ok());
-    // Anything else is not, even a real folder one level up or somewhere else entirely.
-    for p in [r"C:\Users\me\Documents\Photos", r"D:\Projects", r"C:\Users\me\AppData\Local", r"C:\Users\me\AppData\Local\Old\Sub"] {
-        let e = check_listed([r"C:\Users\me\AppData\Local\Old", p], &listed).unwrap_err();
-        assert!(e.contains(p), "{e}");
-    }
+fn a_leftover_row_not_in_the_last_list_is_refused() {
+    let mut shown = vec![folder_row(r"C:\Users\me\AppData\Local\Old", Level::Likely), stale_row(&stale(r"C:\ProgramData\Seek\indexes\a.seekidx"))];
+    let listed = listing_of(&mut shown, Why::Leftover, &[]);
+    let (old, a) = (shown[0].id, shown[1].id);
+    let ask = |ids: &[u32]| resolve_rows(Why::Leftover, None, ids, &listed, &HashMap::new());
+    assert!(ask(&[old, a]).is_ok());
+    // An id the list never gave is refused, whatever else is asked with it.
+    assert!(ask(&[old, 0]).is_err());
+    assert!(ask(&[old, a + 1000]).is_err());
     // Before any list was shown, nothing is accepted.
-    assert!(check_listed([r"C:\x"], &listing_of(&[])).is_err());
+    assert!(resolve_rows(Why::Leftover, None, &[old], &Listing::new(), &HashMap::new()).is_err());
+    // A newer list does not honour the ids of an older one.
+    let mut again = shown.clone();
+    let newer = listing_of(&mut again, Why::Leftover, &[]);
+    assert!(resolve_rows(Why::Leftover, None, &[old], &newer, &HashMap::new()).is_err());
 }
 
 /// The sheet shows the confidence Seek itself listed, not what the request says about it.
@@ -1039,14 +1065,15 @@ fn a_request_cannot_raise_the_level_or_change_the_reasons_the_list_gave() {
 
     let path = s("users/me/appdata/Old App");
     let honest = Reason { text: "Contains programs".into(), points: -4 };
-    let shown = listing_of(&[LeftoverRow { reasons: vec![honest.clone()], ..folder_row(&path, Level::NotSure) }]);
-    // The request as a hostile or stale window would write it: "very likely", with its own reasons.
+    let mut rows = [LeftoverRow { reasons: vec![honest.clone()], ..folder_row(&path, Level::NotSure) }];
+    let shown = listing_of(&mut rows, Why::Leftover, &[]);
+    // The request as a hostile or stale window would write it: the row's id, and "very likely" with its own reasons, which are not read.
     let json = format!(
-        r#"{{"kind":"folders","why":"leftover","folders":[{{"path":{},"level":"veryLikely","reasons":[{{"text":"Looks great","points":9}}]}}]}}"#,
-        serde_json::to_string(&path).unwrap()
+        r#"{{"kind":"folders","why":"leftover","ids":[{}],"level":"veryLikely","reasons":[{{"text":"Looks great","points":9}}]}}"#,
+        rows[0].id
     );
-    let PrepareRequest::Folders { why, folders, .. } = serde_json::from_str(&json).unwrap() else { panic!("not folders") };
-    let cands = folder_candidates(why, folders, &[], &shown).unwrap();
+    let PrepareRequest::Folders { why, ids, .. } = serde_json::from_str(&json).unwrap() else { panic!("not folders") };
+    let cands = resolve_rows(why, None, &ids, &shown, &HashMap::new()).unwrap();
     let prepared = engine.prepare(cands, &[]);
     assert_eq!(prepared.items[0].level, Some(Level::NotSure));
     assert_eq!(prepared.items[0].reasons, vec![honest]);
@@ -1112,7 +1139,7 @@ fn real_leftovers_list_with_index() {
     let claims = LiveClaims::new();
     let installed = claims::read_installed_names();
     let t = Instant::now();
-    let rows = leftovers::scan(&places, &claims, &installed, &RealFacts, &index);
+    let rows = leftovers::scan(&places, &claims, &installed, &index);
     let elapsed = t.elapsed();
 
     // Which folders did the index know? Ask again for the same rows.

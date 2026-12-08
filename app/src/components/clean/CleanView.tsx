@@ -49,12 +49,18 @@ interface Props {
   onUnprotect: (entry: string) => Promise<void>;
   /** `ms`: how long the message stays; errors pass a longer time. */
   notify: (message: string, ms?: number) => void;
+  /** A tab to show, asked for by another view; a new object each time it is asked. */
+  openTab?: { tab: CleanTab };
 }
 
-export const CleanView = memo(function CleanView({ active, deviceId, deviceName, scanDeviceIds, protectedPaths, onProtect, onUnprotect, notify }: Props) {
+export const CleanView = memo(function CleanView({ active, deviceId, deviceName, scanDeviceIds, protectedPaths, onProtect, onUnprotect, notify, openTab }: Props) {
   const api = useApi();
   const ctl = useCleanup(api, active);
-  const [tab, setTab] = useState<CleanTab>("duplicates");
+  const [tab, setTab] = useState<CleanTab>(openTab?.tab ?? "duplicates");
+  // Another view asked for a tab (the Overview's Free up space rows).
+  useEffect(() => {
+    if (openTab) setTab(openTab.tab);
+  }, [openTab]);
   const [seen, setSeen] = useState<Record<CleanTab, boolean>>({ duplicates: true, leftovers: false, apps: false });
   const [sheet, setSheet] = useState<SheetSpec | null>(null);
   const [removedOpen, setRemovedOpen] = useState(false);

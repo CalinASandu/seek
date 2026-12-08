@@ -163,6 +163,7 @@
 .app-row.is-selected .app-line { background: var(--select-quiet); border-radius: var(--r-md); }
 .app-row.is-selected .app-pick:hover, .app-row.is-selected .app-pick:active { background: none; }
 .app-tile { flex: none; width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-size: 15px; font-weight: 650; }
+.app-icon { width: 28px; height: 28px; object-fit: contain; }
 .app-note { color: var(--faint); }
 .app-slot { flex: none; width: 104px; display: flex; justify-content: flex-end; }
 .app-date { color: var(--muted); font-size: var(--fs-xs); }

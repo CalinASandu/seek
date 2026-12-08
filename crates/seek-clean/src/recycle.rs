@@ -8,13 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::facts::Recycler;
+use crate::paths::{is_plain_drive_path, Com};
 
 use windows::core::{implement, Interface, BOOL, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, PROPERTYKEY};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, COINIT};
 use windows::Win32::UI::Shell::{
     FileOperation, FILEOPERATION_FLAGS, IContextMenu, IEnumShellItems, IFileOperation, IFileOperationProgressSink,
     IFileOperationProgressSink_Impl, IShellItem, IShellItem2, SHCreateItemFromParsingName,
@@ -203,14 +201,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 /// Runs `f` on a fresh thread whose COM apartment is single-threaded.
 fn on_sta<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     std::thread::spawn(move || {
-        // SAFETY: balanced with CoUninitialize below; this thread owns its apartment.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr.is_err() {
-            return Err(format!("CoInitializeEx failed: {hr:?}"));
-        }
-        let out = f();
-        unsafe { CoUninitialize() };
-        out
+        let _com = Com::enter(COINIT(0))?;
+        f()
     })
     .join()
     .map_err(|_| "COM thread panicked".to_string())?
@@ -228,7 +220,7 @@ fn wide(p: &Path) -> Vec<u16> {
 /// the item may then have been permanently deleted. NOTE: the file may already be gone when this
 /// returns `Err` for a missing location; callers must treat that as "possibly destroyed".
 pub fn recycle_one(path: &Path) -> Result<RecycleReport, String> {
-    if !is_plain_absolute(path) {
+    if !is_plain_drive_path(path) {
         return Err(format!(
             "Seek only recycles files given by a full drive path, not {}",
             path.display()
@@ -239,48 +231,18 @@ pub fn recycle_one(path: &Path) -> Result<RecycleReport, String> {
     Ok(report)
 }
 
-/// True for `X:\...` or `X:/...` only. Relative paths, UNC and `\\?\` paths, `::{CLSID}` shell
-/// names and `shell:` names are all refused before Windows gets to resolve them.
-fn is_plain_absolute(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let b = s.as_bytes();
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
-        && !crate::paths::has_odd_spelling(path)
-}
-
-/// The real recycler: one `IFileOperation` per path, in order.
+/// The real recycler: one `IFileOperation` for the one path.
 pub struct ShellRecycler;
 
 impl Recycler for ShellRecycler {
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>> {
-        recycle_in_order(paths, |p| {
-            let report = recycle_one(p)?;
-            report.confirmed_location().map(str::to_string)
-        })
+    fn recycle(&self, path: &Path) -> Result<String, String> {
+        // `recycle_one` already confirmed the location; the first successful post carries it.
+        let report = recycle_one(path)?;
+        report
+            .bin_location()
+            .map(str::to_string)
+            .ok_or_else(|| "Windows reported no Recycle Bin location for the item".to_string())
     }
-}
-
-/// Runs `one` for each path in order and stops at the first failure: every later path is an
-/// `Err` that says it was not attempted.
-fn recycle_in_order(
-    paths: &[PathBuf],
-    mut one: impl FnMut(&Path) -> Result<String, String>,
-) -> Vec<Result<String, String>> {
-    let mut out = Vec::with_capacity(paths.len());
-    let mut stopped = false;
-    for p in paths {
-        if stopped {
-            out.push(Err("Not attempted, because an earlier item could not be confirmed in the Recycle Bin".to_string()));
-            continue;
-        }
-        let r = one(p);
-        stopped = r.is_err();
-        out.push(r);
-    }
-    out
 }
 
 /// The cause of one item not reaching the bin, as a clause with no full stop and no word on what
@@ -635,14 +597,16 @@ fn restore_each(
 fn restore_many_checked(jobs: &[Job], owner: isize, deadline: std::time::Duration) -> Vec<Result<(), String>> {
     let jobs = jobs.to_vec();
     bounded(jobs.len(), deadline, move |answer, cancel| {
-        // SAFETY: COM objects stay on this thread and drop before CoUninitialize.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr.is_err() {
-            for i in 0..jobs.len() {
-                answer(i, Err(format!("CoInitializeEx failed: {hr:?}")));
+        // COM objects stay on this thread and drop before `_com`.
+        let _com = match Com::enter(COINIT(0)) {
+            Ok(c) => c,
+            Err(e) => {
+                for i in 0..jobs.len() {
+                    answer(i, Err(e.clone()));
+                }
+                return;
             }
-            return;
-        }
+        };
         // SAFETY: as above.
         match unsafe { list_bin() } {
             Err(e) => {
@@ -662,8 +626,6 @@ fn restore_many_checked(jobs: &[Job], owner: isize, deadline: std::time::Duratio
                 });
             }
         }
-        // SAFETY: balanced with CoInitializeEx above.
-        unsafe { CoUninitialize() };
     })
 }
 
@@ -755,7 +717,8 @@ pub fn undelete_unchecked(bin_path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded, failure_text, is_plain_absolute, matches_original, recycle_in_order, recycle_one, restore_each, Job, PUT_BACK_STUCK, STILL_WAITING};
+    use crate::paths::is_plain_drive_path;
+    use super::{bounded, failure_text, matches_original, recycle_one, restore_each, Job, PUT_BACK_STUCK, STILL_WAITING};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -878,11 +841,11 @@ mod tests {
             "shell:RecycleBinFolder",
             "",
         ] {
-            assert!(!is_plain_absolute(Path::new(bad)), "{bad}");
+            assert!(!is_plain_drive_path(Path::new(bad)), "{bad}");
             assert!(recycle_one(Path::new(bad)).is_err(), "{bad}");
         }
-        assert!(is_plain_absolute(Path::new(r"C:\a\b.txt")));
-        assert!(is_plain_absolute(Path::new("d:/a/b.txt")));
+        assert!(is_plain_drive_path(Path::new(r"C:\a\b.txt")));
+        assert!(is_plain_drive_path(Path::new("d:/a/b.txt")));
     }
 
     #[test]
@@ -899,33 +862,13 @@ mod tests {
             r"C:\x\foo ",
             r"C:\x\foo.\bar",
         ] {
-            assert!(!is_plain_absolute(Path::new(bad)), "{bad}");
+            assert!(!is_plain_drive_path(Path::new(bad)), "{bad}");
             assert!(recycle_one(Path::new(bad)).is_err(), "{bad}");
         }
         for fine in [r"C:\x\.hidden\a..b.txt", r"C:\x\.config", r"C:\x\a..b", r"C:\x\a.b"] {
-            assert!(is_plain_absolute(Path::new(fine)), "{fine}");
+            assert!(is_plain_drive_path(Path::new(fine)), "{fine}");
             assert!(!crate::paths::has_odd_spelling(Path::new(fine)), "{fine}");
         }
-    }
-
-    #[test]
-    fn a_batch_stops_at_the_first_failure_and_marks_the_rest() {
-        let paths: Vec<PathBuf> = ["a", "b", "c", "d"].iter().map(PathBuf::from).collect();
-        let mut seen = Vec::new();
-        let out = recycle_in_order(&paths, |p| {
-            seen.push(p.to_path_buf());
-            if p == Path::new("b") {
-                Err("b failed".into())
-            } else {
-                Ok(format!("bin-{}", p.display()))
-            }
-        });
-        assert_eq!(seen, vec![PathBuf::from("a"), PathBuf::from("b")], "c and d never attempted");
-        assert_eq!(out.len(), 4);
-        assert_eq!(out[0], Ok("bin-a".to_string()));
-        assert_eq!(out[1], Err("b failed".to_string()));
-        assert!(out[2].as_ref().unwrap_err().contains("Not attempted"));
-        assert!(out[3].is_err());
     }
 
     #[test]

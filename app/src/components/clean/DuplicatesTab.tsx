@@ -256,12 +256,11 @@ function DupBar({ ctl, groups, onReview }: { ctl: CleanController; groups: DupGr
 
   const review = () => {
     const picked = ctl.dupTicks.get();
+    const groups = ctl.dup.get().groups.filter((g) => g.copies.some((c) => picked.has(c.path)));
     const request: PrepareRequest = {
       kind: "duplicates",
-      groups: ctl.dup
-        .get()
-        .groups.filter((g) => g.copies.some((c) => picked.has(c.path)))
-        .map((g) => g.copies.map((c) => ({ path: c.path, deviceId: c.deviceId }))),
+      scan: groups[0]?.scan ?? 0,
+      groups: groups.map((g) => ({ group: g.id, copies: g.copies.map((c) => c.id) })),
     };
     onReview({ request, picked: new Set(picked), contents: NO_CONTENTS, clear: () => ctl.clearDup() });
   };

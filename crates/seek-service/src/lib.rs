@@ -2,6 +2,7 @@
 //! over a named pipe.
 
 pub mod access;
+pub mod history;
 mod hub;
 mod journal_ops;
 pub mod memory;

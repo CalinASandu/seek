@@ -11,8 +11,6 @@ export const LEVEL_TEXT: Record<Level, string> = {
 /** Bars filled out of four. */
 export const LEVEL_BARS: Record<Level, number> = { veryLikely: 4, likely: 3, notSure: 2, probablyInUse: 1 };
 
-export const LEVEL_ORDER: Level[] = ["veryLikely", "likely", "notSure", "probablyInUse"];
-
 /**
  * Why a row can't be ticked, in plain words. Mirrors `reasons.rs::lock_reason` (which is phrased for
  * after the fact, "...so it was left in place"); here it is said about a row that is still there.
