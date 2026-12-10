@@ -2,10 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowDownRight, ArrowUpRight, ChevronRight, Copy, FileX2, FolderX, HardDrive, Sparkles } from "lucide-react";
 import { useApi } from "../../api/context";
 import type { Device, DriveHistory, PastMonth } from "../../api/types";
-import { formatRelative, formatSize } from "../../lib/format";
+import { likelyLeftovers } from "../../lib/clean";
+import { formatRelative, formatSize, lastName, pluralize } from "../../lib/format";
 import { pickHeadline, storyScore, type HeadlineInput } from "../../lib/headlines";
-import { DAY, RANGES, flows, fullBy, measuredDays, movers, series, usedAt, type Range } from "../../lib/history";
+import { DAY, RANGES, bucketEnd, bucketLabel, flows, fullBy, measuredDays, movers, series, usedAt, type Range } from "../../lib/history";
 import { Segmented } from "../Segmented";
+import { DayBars } from "./DayBars";
+import { DayPanel } from "./DayPanel";
+import { Mover } from "./Mover";
 import { TimeChart, type Line } from "./TimeChart";
 
 interface Props {
@@ -14,11 +18,21 @@ interface Props {
   /** Opens a folder of a drive in Space. */
   onOpenFolder: (deviceId: string, path: string) => void;
   onOpenClean: (tab: "duplicates" | "leftovers") => void;
+  /** "Always protect" from the review of picked files. */
+  onProtect: (path: string) => Promise<void>;
 }
+
+type Mode = "day" | "fill";
+const MODES = [
+  { id: "day" as const, label: "Day by day" },
+  { id: "fill" as const, label: "Fill" },
+];
 
 interface Loaded {
   history: DriveHistory;
   past: PastMonth[];
+  /** Files left out of the past because their dates can't be right. */
+  undated: { bytes: number; files: number };
 }
 
 interface FreeUp {
@@ -31,15 +45,11 @@ interface FreeUp {
 
 const HEADLINE_KEY = "seek.headline";
 const RANGE_KEY = "seek.overviewRange";
+const MODE_KEY = "seek.overviewMode";
 
 function shortName(d: Device): string {
   // "System (C:)" → "C:"; names without a letter stay whole
   return /\(([A-Z]:)\)/.exec(d.displayName)?.[1] ?? d.displayName;
-}
-
-function lastName(path: string): { name: string; parent: string } {
-  const parts = path.replace(/\\+$/, "").split("\\");
-  return { name: parts[parts.length - 1] || path, parent: parts.slice(0, -1).join("\\") };
 }
 
 function readRange(): Range {
@@ -48,6 +58,14 @@ function readRange(): Range {
     return RANGES.some((r) => r.id === v) ? (v as Range) : "6m";
   } catch {
     return "6m";
+  }
+}
+
+function readMode(): Mode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "fill" ? "fill" : "day";
+  } catch {
+    return "day";
   }
 }
 
@@ -69,21 +87,6 @@ function rememberHeadline(input: HeadlineInput) {
     /* ignore */
   }
   return h;
-}
-
-function Spark({ values, color }: { values: number[]; color: string }) {
-  if (values.length < 2) return <svg className="ov-spark" width={64} height={20} aria-hidden />;
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const span = max - min || 1;
-  const d = values
-    .map((v, i) => `${i ? "L" : "M"}${((i / (values.length - 1)) * 62 + 1).toFixed(1)},${(18 - ((v - min) / span) * 16).toFixed(1)}`)
-    .join("");
-  return (
-    <svg className="ov-spark" width={64} height={20} aria-hidden style={{ color }}>
-      <path d={d} />
-    </svg>
-  );
 }
 
 /** The selected drive's used space across the whole band, drawn faintly behind the headline: the page's own data as its backdrop. */
@@ -112,11 +115,16 @@ function Ridge({ points, color }: { points: { t: number; used: number; total: nu
   );
 }
 
-export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
+export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: Props) {
   const api = useApi();
   const [data, setData] = useState<Record<string, Loaded>>({});
   const [range, setRangeState] = useState<Range>(readRange);
-  const [focus, setFocus] = useState<string | null>(null);
+  const [mode, setModeState] = useState<Mode>(readMode);
+  const [focus, setFocusState] = useState<string | null>(null);
+  /** Start of the selected bar of Day by day. */
+  const [selected, setSelected] = useState<number | null>(null);
+  /** Where the selected bar's new files landed, as its panel loaded them (keyed by the bar's start). */
+  const [landed, setLanded] = useState<{ start: number; folders: [string, number][] } | null>(null);
   const [free, setFree] = useState<FreeUp | null>(null);
   const now = useMemo(() => Date.now(), []);
   const ids = drives.map((d) => d.id).join(",");
@@ -126,7 +134,7 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
     void Promise.all(
       drives.map(async (d) => {
         const [history, past] = await Promise.all([api.historyGet(d.id, 0), api.historyPast(d.id)]);
-        return [d.id, { history, past }] as const;
+        return [d.id, { history, past: past.months, undated: { bytes: past.undatedBytes, files: past.undatedFiles } }] as const;
       }),
     ).then((rows) => live && setData(Object.fromEntries(rows)), () => undefined);
     return () => {
@@ -141,11 +149,12 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
       ([scan, left, hist]) => {
         if (!live) return;
         const monthAgo = Date.now() - 30 * DAY;
+        const likely = likelyLeftovers(left);
         setFree({
           dupes: scan.found.length || scan.checkedBytes > 0 ? scan.found.reduce((a, g) => a + g.freeable, 0) : null,
           dupeGroups: scan.found.length,
-          leftovers: left.reduce((a, r) => a + r.size, 0),
-          leftoverCount: left.length,
+          leftovers: likely.reduce((a, r) => a + r.size, 0),
+          leftoverCount: likely.length,
           freed: hist.filter((h) => h.binPath && h.timeMs >= monthAgo && !h.putBackMs).reduce((a, h) => a + h.size, 0),
         });
       },
@@ -156,7 +165,21 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
     };
   }, [api]);
 
+  const setMode = (m: Mode) => {
+    setModeState(m);
+    try {
+      localStorage.setItem(MODE_KEY, m);
+    } catch {
+      /* ignore */
+    }
+  };
+  // another drive or range has other bars: the selection goes
+  const setFocus = (id: string) => {
+    setFocusState(id);
+    setSelected(null);
+  };
   const setRange = (r: Range) => {
+    setSelected(null);
     setRangeState(r);
     try {
       localStorage.setItem(RANGE_KEY, r);
@@ -219,15 +242,23 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
   const fl = useMemo(() => (focused ? flows(focused.points, from, spec.bucket) : []), [focused, from, spec.bucket]);
   const bucketMs = spec.bucket === "day" ? DAY : spec.bucket === "week" ? 7 * DAY : 30.4 * DAY;
   const moved = useMemo(() => (focused ? movers(focused.loaded.history, focused.loaded.past, from) : []), [focused, from]);
+  const firstGrowing = moved.find((m) => m.delta > 0)?.path;
+  const selFlow = mode === "day" && selected !== null ? (fl.find((f) => f.start === selected) ?? null) : null;
+  // The lists below follow the chart: the selected bar when there is one, else the whole range.
+  const selEnd = selFlow ? bucketEnd(selFlow.start, spec.bucket) : now + 1;
   const gone = useMemo(
     () =>
       lines
         .flatMap((l) => l.loaded.history.gone.map((g) => ({ ...g, drive: l.name })))
-        .filter((g) => g.seenMs >= from)
+        .filter((g) => g.seenMs >= (selFlow?.start ?? from) && g.seenMs < selEnd)
         .sort((a, b) => b.seenMs - a.seenMs)
         .slice(0, 6),
-    [lines, from],
+    [lines, from, selFlow, selEnd],
   );
+  const period = selFlow
+    ? bucketLabel(selFlow.start, spec.bucket)
+    : `since ${new Date(from).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}`;
+  const weekFolders = selFlow && landed?.start === selFlow.start ? landed.folders : null;
   const inRange = (() => {
     if (!focused) return null;
     const real = focused.points;
@@ -312,7 +343,7 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
       <section className="ov-sec ov-in">
         <div className="ov-sec-head">
           <div>
-            <h2 className="ov-sec-title">Used space</h2>
+            <h2 className="ov-sec-title">{mode === "day" ? "Day by day" : "Used space"}</h2>
             <p className="ov-sec-sub">
               {inRange !== null && focused && (
                 <>
@@ -321,11 +352,49 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
                 </>
               )}
               <span className="ov-legend-dash" /> rebuilt from file dates
+              {mode === "fill" && focused && focused.loaded.undated.bytes > 0 && (
+                <span
+                  className="ov-undated"
+                  title={`${pluralize(focused.loaded.undated.files, "file")} on ${focused.name} have a date that can't be right (before 1990 or in the future), so Seek can't tell when they arrived. They are left out of the bars and the line before tracking began.`}
+                >
+                  {" · "}
+                  {formatSize(focused.loaded.undated.bytes)} with unknown dates left out
+                </span>
+              )}
             </p>
           </div>
-          <Segmented items={RANGES.map((r) => ({ id: r.id, label: r.label }))} value={range} onChange={setRange} label="Range" kind="radio" className="is-small" />
+          <div className="ov-switches">
+            <Segmented items={MODES} value={mode} onChange={setMode} label="Chart" kind="radio" className="is-small" />
+            <Segmented items={RANGES.map((r) => ({ id: r.id, label: r.label }))} value={range} onChange={setRange} label="Range" kind="radio" className="is-small" />
+          </div>
         </div>
-        {lines.length > 0 ? (
+        {lines.length > 0 && mode === "day" && focused ? (
+          <>
+            <DayBars
+              name={focused.name}
+              color={focused.color}
+              flows={fl}
+              bucket={spec.bucket}
+              bucketMs={bucketMs}
+              from={from}
+              now={now}
+              drawKey={`${range}|${focused.id}`}
+              undated={focused.loaded.undated}
+              selected={selFlow?.start ?? null}
+              onSelect={setSelected}
+            />
+            {selFlow && (
+              <DayPanel
+                key={`${focused.id}|${selFlow.start}`}
+                deviceId={focused.id}
+                flow={selFlow}
+                bucket={spec.bucket}
+                onFolders={(folders) => setLanded({ start: selFlow.start, folders })}
+                onProtect={onProtect}
+              />
+            )}
+          </>
+        ) : lines.length > 0 ? (
           <TimeChart
             lines={lines}
             focus={focusId}
@@ -344,39 +413,57 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean }: Props) {
       <div className="ov-cols ov-in">
         <section className="ov-sec">
           <h2 className="ov-sec-title">Where it went</h2>
-          <p className="ov-sec-sub">{focused ? `${focused.device.displayName}, in this view` : ""}</p>
-          {moved.length === 0 ? (
+          <p className="ov-sec-sub">{focused ? `${focused.device.displayName}, ${period}` : ""}</p>
+          {selFlow && focused ? (
+            weekFolders === null ? (
+              <p className="ov-none">Looking at that {spec.bucket}…</p>
+            ) : weekFolders.length === 0 ? (
+              <p className="ov-none">No new files found. Files already there may have grown.</p>
+            ) : (
+              <ul className="ov-list">
+                {weekFolders.map(([path, bytes], i) => (
+                  <Mover
+                    key={`${focused.id}|${selFlow.start}|${path}`}
+                    deviceId={focused.id}
+                    path={path}
+                    delta={bytes}
+                    color={focused.color}
+                    from={selFlow.start}
+                    to={selEnd}
+                    startOpen={i === 0}
+                    onOpenFolder={onOpenFolder}
+                  />
+                ))}
+              </ul>
+            )
+          ) : moved.length === 0 ? (
             <p className="ov-none">Nothing moved much.</p>
           ) : (
             <ul className="ov-list">
-              {moved.map((m) => {
-                const n = lastName(m.path);
-                return (
-                  <li key={m.path}>
-                    <button type="button" className="ov-row" onClick={() => focused && onOpenFolder(focused.id, m.path)} title={`Open ${m.path} in Space`}>
-                      <span className="ov-row-main">
-                        <span className="ov-row-name">{n.name}</span>
-                        <span className="ov-row-path">{n.parent}</span>
-                      </span>
-                      <Spark values={m.trail} color={focused?.color ?? "currentColor"} />
-                      <span className={`ov-row-val ${m.delta >= 0 ? "ov-up" : "ov-down"}`}>
-                        {m.delta >= 0 ? "+" : "−"}
-                        {formatSize(Math.abs(m.delta))}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
+              {focused &&
+                moved.map((m) => (
+                  <Mover
+                    key={`${focused.id}|${m.path}`}
+                    deviceId={focused.id}
+                    path={m.path}
+                    delta={m.delta}
+                    trail={m.trail}
+                    color={focused.color}
+                    from={m.since}
+                    startOpen={m.path === firstGrowing}
+                    onOpenFolder={onOpenFolder}
+                  />
+                ))}
             </ul>
           )}
-          {moved[0]?.rebuilt && <p className="ov-foot">From file dates: what arrived, not what left.</p>}
+          {!selFlow && moved[0]?.rebuilt && <p className="ov-foot">From file dates: what arrived, not what left.</p>}
         </section>
 
         <section className="ov-sec">
           <h2 className="ov-sec-title">Big files that left</h2>
-          <p className="ov-sec-sub">100 MB and up, on every drive</p>
+          <p className="ov-sec-sub">100 MB and up, on every drive, {period}</p>
           {gone.length === 0 ? (
-            <p className="ov-none">No big files gone in this view.</p>
+            <p className="ov-none">{selFlow ? "None that big left then." : "No big files gone in this view."}</p>
           ) : (
             <ul className="ov-list">
               {gone.map((g) => {

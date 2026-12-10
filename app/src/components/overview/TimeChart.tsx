@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatSize } from "../../lib/format";
-import type { Flow, Point } from "../../lib/history";
+import { DAY, type Flow, type Point } from "../../lib/history";
 
 export interface Line {
   id: string;
@@ -27,7 +27,7 @@ const H_GAP = 30;
 const H_BARS = 64;
 const M = { top: 14, right: 64, bottom: 24, left: 44 };
 
-function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] {
+export function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] {
   const ref = useRef<T>(null);
   const [w, setW] = useState(0);
   useLayoutEffect(() => {
@@ -41,10 +41,8 @@ function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] 
   return [ref, w];
 }
 
-const DAY = 86_400_000;
-
 /** Time ticks that suit the span: weeks, months, quarters or years, at most 6. */
-function timeTicks(from: number, to: number): { t: number; label: string }[] {
+export function timeTicks(from: number, to: number): { t: number; label: string }[] {
   const span = to - from;
   const out: { t: number; label: string }[] = [];
   if (span <= 45 * DAY) {
@@ -91,7 +89,7 @@ function pointAt(points: Point[], t: number): Point | null {
 }
 
 /** A rounded-top bar from the baseline: 4 px radius on the end away from it. */
-function bar(x: number, w: number, y0: number, y1: number): string {
+export function bar(x: number, w: number, y0: number, y1: number): string {
   const up = y1 < y0;
   const h = Math.abs(y1 - y0);
   const r = Math.min(3, w / 2, h);

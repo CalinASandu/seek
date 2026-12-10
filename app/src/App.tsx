@@ -285,6 +285,7 @@ function Shell() {
               setCleanTab({ tab });
               setView("clean");
             }}
+            onProtect={protectPath}
           />
         </main>
       ) : view === "space" ? (

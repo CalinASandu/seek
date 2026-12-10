@@ -436,8 +436,11 @@ describe("Leftovers and the meter", () => {
     expect(screen.queryByText("Code")).toBeNull();
     const heading = screen.getByRole("button", { name: /^Probably still in use/ });
     expect(heading).toHaveAttribute("aria-expanded", "false");
+    expect(heading.textContent).toMatch(/\d+ folders? · [\d.]+ (B|KB|MB|GB)/);
+    expect(screen.getByText(/probably still in use, listed last/)).toBeInTheDocument();
     await user.click(heading);
     expect(await screen.findByText("Code")).toBeInTheDocument();
+    expect(screen.getByText(/An app on this PC may still use these/)).toBeInTheDocument();
   });
 });
 

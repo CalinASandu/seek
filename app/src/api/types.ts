@@ -139,7 +139,7 @@ export interface TypeTotal {
 // ---- Decimator (Cleanup): mirrors crates/seek-clean/src/model.rs --------------------------------------------
 
 /** Why an item is up for removal. */
-export type Why = "duplicate" | "leftover" | "uninstall" | "staleData";
+export type Why = "duplicate" | "leftover" | "uninstall" | "staleData" | "picked";
 
 /** Why an item cannot be removed. */
 export type Lock =
@@ -249,7 +249,9 @@ export interface AppRow {
 export type PrepareRequest =
   | { kind: "duplicates"; scan: number; groups: { group: number; copies: number[] }[] }
   | { kind: "folders"; why: Why; ids: number[]; appId?: string }
-  | { kind: "stale"; ids: number[] };
+  | { kind: "stale"; ids: number[] }
+  /** Files ticked in the Overview's day panel, named by the ids `historyDay` gave them. */
+  | { kind: "picked"; ids: number[] };
 
 export interface ReviewItem {
   id: number;
@@ -350,6 +352,25 @@ export interface DriveHistory {
 export interface PastMonth {
   monthMs: number;
   folders: [string, number][];
+  /** The same bytes per day: [UTC day start, bytes]. */
+  days?: [number, number][];
+}
+
+/** The rebuilt past, and the files left out of it because their arrival date can't be right (1970, the future). */
+export interface PastAnswer {
+  months: PastMonth[];
+  undatedBytes: number;
+  undatedFiles: number;
+}
+
+/** A file that arrived in a day or week; `id` is what a review asks it by. */
+export interface DayFile extends ResultRow {
+  id: number;
+}
+/** What arrived on one drive in one day or week: the deepest folders it went to, and the biggest new files. */
+export interface DayFiles {
+  folders: [string, number][];
+  files: DayFile[];
 }
 
 export interface SeekApi {
@@ -392,7 +413,11 @@ export interface SeekApi {
   /** A drive's recorded history from `fromMs` on (empty for drives without history). */
   historyGet(deviceId: string, fromMs: number): Promise<DriveHistory>;
   /** How today's files arrived, month by month: rebuilt from file dates. */
-  historyPast(deviceId: string): Promise<PastMonth[]>;
+  historyPast(deviceId: string): Promise<PastAnswer>;
+  /** Where files that arrived in [fromMs, toMs) (no toMs: up to now) landed inside `path`: the deepest folders holding them, (full path, bytes). */
+  historyInside(deviceId: string, path: string, fromMs: number, toMs?: number): Promise<[string, number][]>;
+  /** What arrived on a drive in [fromMs, toMs): where it landed and the biggest new files. */
+  historyDay(deviceId: string, fromMs: number, toMs: number): Promise<DayFiles>;
   onEvent(cb: (e: SeekEvent) => void): () => void;
 
   // ---- Decimator (Cleanup) ----

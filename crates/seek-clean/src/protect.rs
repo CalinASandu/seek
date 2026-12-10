@@ -377,7 +377,7 @@ pub fn lock_for(
     why: Why,
     user_protected: &[String],
 ) -> Option<Lock> {
-    let dup = why == Why::Duplicate;
+    let dup = matches!(why, Why::Duplicate | Why::Picked);
     if !is_supported(canon_path) {
         return Some(Lock::UnsupportedPath);
     }
@@ -417,7 +417,7 @@ pub fn candidate_lock(places: &Places, canon_path: &str, why: Why) -> Option<Loc
     let ok = match why {
         Why::Leftover => is_scan_root_child(places, canon_path) && !never_listed(places, canon_path),
         Why::StaleData => is_seek_data_file(places, canon_path),
-        Why::Duplicate | Why::Uninstall => true,
+        Why::Duplicate | Why::Uninstall | Why::Picked => true,
     };
     (!ok).then_some(Lock::UnsupportedPath)
 }
@@ -660,6 +660,25 @@ mod tests {
             assert_eq!(lock(&app, Why::Uninstall), None);
             assert!(!hidden(&app));
         }
+    }
+
+    #[test]
+    fn a_picked_file_is_locked_like_a_duplicate_copy() {
+        for p in [
+            r"C:\Windows\x.dll",
+            r"C:\Program Files\App\a.exe",
+            r"C:\Users\bob\Documents\a.txt",
+            r"C:\Users\me\AppData\Local\a.db",
+            r"C:\ProgramData\Vendor\x.bin",
+            r"D:\code\proj\.git\objects\ab\cd",
+        ] {
+            assert!(lock(p, Why::Picked).is_some(), "{p}");
+            assert_eq!(lock(p, Why::Picked), lock(p, Why::Duplicate), "{p}");
+        }
+        assert_eq!(lock(r"D:\Photos\a.jpg", Why::Picked), None);
+        let prot = vec![r"D:\Keep".to_string()];
+        assert_eq!(lock_p(r"D:\Keep\a.txt", Why::Picked, &prot), Some(Lock::Protected));
+        assert_eq!(candidate_lock(&places(), r"d:\photos\a.jpg", Why::Picked), None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ import type {
   Reason,
   Recorded,
   ReviewItem,
+  DayFile,
   SeekApi,
   UninstallState,
   Why,
@@ -38,6 +39,10 @@ export interface MockCleanOptions {
   delay: () => Promise<void>;
   protectedPaths: () => string[];
   now: number;
+  /** A file the Overview's day panel listed, by id (for `picked` reviews). */
+  dayFile?: (id: number) => DayFile | undefined;
+  /** Files that moved: they leave the day panel's lists. */
+  dayMoved?: (paths: string[]) => void;
 }
 
 export type CleanApi = Pick<
@@ -578,6 +583,7 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
     }
     groups = next;
     scan.found = scan.found.flatMap((g) => groups.filter((x) => x.id === g.id));
+    opts.dayMoved?.(paths);
     leftovers = leftovers.filter((r) => !set.has(r.path.toLowerCase()));
     for (const [k, rows] of uninstallLeft) uninstallLeft.set(k, rows.filter((r) => !set.has(r.path.toLowerCase())));
   }
@@ -659,6 +665,16 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
           }
         });
         return review(items);
+      }
+      if (req.kind === "picked") {
+        return review(
+          req.ids.flatMap((id) => {
+            const f = opts.dayFile?.(id);
+            if (!f) return []; // not listed by the day panel: left out, like the engine
+            const locked = /\\appdata\\/i.test(f.fullPath) ? ("appData" as Lock) : isProtected(f.fullPath) ? ("protected" as Lock) : null;
+            return [{ ...base, path: f.fullPath, size: f.size, modifiedMs: f.modified, why: "picked" as Why, lock: locked, needsAdmin: false }];
+          }),
+        );
       }
       if (req.kind === "stale") {
         return review(

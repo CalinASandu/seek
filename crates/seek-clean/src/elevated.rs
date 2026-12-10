@@ -115,7 +115,7 @@ pub fn check_item(item: &ReviewItem, places: &Places, live_devices: &HashSet<Dev
                 }
             }
         }
-        Why::Duplicate => return Err(OUTSIDE.into()),
+        Why::Duplicate | Why::Picked => return Err(OUTSIDE.into()),
     }
     Ok(())
 }

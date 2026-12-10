@@ -390,6 +390,8 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
     delay,
     protectedPaths: () => settings.protectedPaths,
     now,
+    dayFile: history.file,
+    dayMoved: history.drop,
   });
 
   return {
@@ -614,7 +616,16 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
     },
     async historyPast(deviceId) {
       await delay();
-      return history.past(deviceId);
+      // a few files with dates that can't be right, as real drives have
+      return { months: history.past(deviceId), undatedBytes: deviceId === "dev-c" ? 1.3 * 1024 ** 3 : 0, undatedFiles: deviceId === "dev-c" ? 214 : 0 };
+    },
+    async historyInside(_deviceId, path, fromMs, toMs) {
+      await delay();
+      return history.inside(path, fromMs, toMs);
+    },
+    async historyDay(deviceId, fromMs, toMs) {
+      await delay();
+      return history.day(deviceId, fromMs, toMs);
     },
     onEvent(cb) {
       listeners.add(cb);

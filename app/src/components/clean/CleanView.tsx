@@ -3,7 +3,7 @@ import { History, Zap } from "lucide-react";
 import { useApi } from "../../api/context";
 import type { AppRow, PrepareRequest } from "../../api/types";
 import { useCleanup, type CleanController } from "../../hooks/useCleanup";
-import { groupFreeable, visibleGroups } from "../../lib/clean";
+import { groupFreeable, likelyLeftovers, visibleGroups } from "../../lib/clean";
 import { formatSize, pluralize } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Segmented, type SegmentedItem } from "../Segmented";
@@ -311,8 +311,10 @@ function LeftoversHead({ ctl, onScan }: { ctl: CleanController; onScan: () => vo
   const status = useStore(ctl.leftovers, (s) => s.status);
   const rows = useStore(ctl.leftovers, (s) => s.rows);
   const loading = status === "loading";
-  const likely = useMemo(() => rows.filter((r) => r.level !== "probablyInUse"), [rows]);
+  const likely = useMemo(() => likelyLeftovers(rows), [rows]);
   const bytes = useMemo(() => likely.reduce((s, r) => s + r.size, 0), [likely]);
+  const inUse = rows.length - likely.length;
+  const inUseBytes = useMemo(() => rows.reduce((s, r) => s + r.size, 0) - bytes, [rows, bytes]);
   const first = status === "idle" || (loading && rows.length === 0);
   const none = status === "ready" && rows.length === 0;
   return (
@@ -326,7 +328,8 @@ function LeftoversHead({ ctl, onScan }: { ctl: CleanController; onScan: () => vo
             ? "Folders that apps you removed left behind."
             : status === "error"
               ? "Couldn't look for leftovers."
-              : `in ${pluralize(likely.length, "folder")} that may be left over`
+              : `in ${pluralize(likely.length, "folder")} that may be left over` +
+                (inUse > 0 ? ` · ${formatSize(inUseBytes)} in ${pluralize(inUse, "folder")} probably still in use, listed last` : "")
         }
         action={first ? "Scan" : "Rescan"}
         disabled={loading}

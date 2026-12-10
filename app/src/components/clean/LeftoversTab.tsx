@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type CSSProperties } from "react";
 import { ChevronRight, Folder, FolderCheck } from "lucide-react";
 import type { LeftoverRow, PrepareRequest, Why } from "../../api/types";
 import type { CleanController } from "../../hooks/useCleanup";
-import { isProtectedPath, lockText } from "../../lib/clean";
+import { isProtectedPath, likelyLeftovers, lockText } from "../../lib/clean";
 import { formatInt, formatModified, formatSize, pluralize } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { ConfidenceMeter, ReasonList } from "./ConfidenceMeter";
@@ -32,8 +32,9 @@ export function LeftoversTab({ ctl, onReview }: Props) {
   const [inUseOpen, setInUseOpen] = useState(false);
 
   // the backend lists them most likely first, the biggest first within a level
-  const main = useMemo(() => rows.filter((r) => r.level !== "probablyInUse"), [rows]);
+  const main = useMemo(() => likelyLeftovers(rows), [rows]);
   const inUse = useMemo(() => rows.filter((r) => r.level === "probablyInUse"), [rows]);
+  const inUseBytes = useMemo(() => inUse.reduce((a, r) => a + r.size, 0), [inUse]);
 
   return (
     <div className="clean-panel-inner">
@@ -65,8 +66,16 @@ export function LeftoversTab({ ctl, onReview }: Props) {
                     <button className="cl-section-btn" aria-expanded={inUseOpen} onClick={() => setInUseOpen((o) => !o)}>
                       <ChevronRight size={14} className="chev" aria-hidden="true" />
                       <span>Probably still in use</span>
-                      <span className="cl-section-count tnum">{formatInt(inUse.length)}</span>
+                      <span className="cl-section-count tnum">
+                        {pluralize(inUse.length, "folder")} · {formatSize(inUseBytes)}
+                      </span>
                     </button>
+                    {inUseOpen && (
+                      <p className="cl-section-note">
+                        An app on this PC may still use these. Look inside before removing one; nothing here is counted
+                        in the total above.
+                      </p>
+                    )}
                   </li>
                   {inUseOpen && inUse.map((r) => <LeftRow key={r.path} row={r} ctl={ctl} />)}
                 </>

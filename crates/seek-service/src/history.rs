@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use seek_core::history::{
-    past, tracked_folders, DriveHistory, FillSample, FolderSnapshot, GoneFile, PastMonth, FILL_EVERY_MS,
-    GONE_MIN_BYTES,
+    arrived, landed, past, tracked_folders, Past, DriveHistory, FillSample, FolderSnapshot, GoneFile, PastMonth,
+    FILL_EVERY_MS, GONE_MIN_BYTES,
 };
-use seek_core::{Change, Device, DeviceId, DeviceIndex};
+use seek_core::{materialize, Change, Device, DeviceId, DeviceIndex, Hit, ResultRow, SearchDevice};
 
 use crate::state::{now_ms, State};
 
@@ -30,7 +30,7 @@ pub struct HistoryStore {
     /// The UTC day (days since the epoch) of each drive's newest folder snapshot, once known.
     snapped: Mutex<HashMap<DeviceId, i64>>,
     /// The last rebuilt past, for the index version it was computed from.
-    past: Mutex<Option<(PastKey, Arc<Vec<PastMonth>>)>>,
+    past: Mutex<Option<(PastKey, Arc<Past>)>>,
 }
 
 impl HistoryStore {
@@ -113,7 +113,10 @@ impl HistoryStore {
     pub fn snapshot_due(&self, id: DeviceId, now: i64) -> bool {
         let known = self.snapped.lock().unwrap().get(&id).copied();
         let day = known.unwrap_or_else(|| {
-            let last = self.read(id).folders.last().map_or(i64::MIN, |s| s.day_ms.div_euclid(DAY_MS));
+            // the newest up to today: one dated later was taken while the clock was ahead
+            let today = now.div_euclid(DAY_MS);
+            let last = self.read(id).folders.iter().rev().map(|s| s.day_ms.div_euclid(DAY_MS)).find(|&d| d <= today);
+            let last = last.unwrap_or(i64::MIN);
             self.snapped.lock().unwrap().insert(id, last);
             last
         });
@@ -263,6 +266,7 @@ impl State {
     pub fn history_get(&self, id: DeviceId, from_ms: i64, sid: &str, elevated: bool, own_hidden: &[String]) -> DriveHistory {
         let Some(d) = self.own_drive(id) else { return DriveHistory::default() };
         let mut h = self.history.read(id);
+        h.hide_future(now_ms());
         h.fill.retain(|s| s.time_ms >= from_ms);
         h.folders.retain(|s| s.day_ms >= from_ms);
         h.gone.retain(|g| g.seen_ms >= from_ms);
@@ -274,32 +278,103 @@ impl State {
         h
     }
 
-    /// `HistoryPast`: how today's files arrived, month by month. Loads the drive's index like the Space view does.
-    pub fn history_past(&self, id: DeviceId, sid: &str, elevated: bool, own_hidden: &[String]) -> Vec<PastMonth> {
-        let Some(d) = self.own_drive(id) else { return Vec::new() };
+    /// `HistoryPast`: how today's files arrived, month by month, and how much has no date to trust. Loads the
+    /// drive's index like the Space view does.
+    pub fn history_past(&self, id: DeviceId, sid: &str, elevated: bool, own_hidden: &[String]) -> Past {
+        let Some(d) = self.own_drive(id) else { return Past::default() };
         self.ensure_loaded(&[id], "history of the past");
-        let Some(ix) = self.indexes.read().unwrap().get(&id).cloned() else { return Vec::new() };
+        let Some(ix) = self.indexes.read().unwrap().get(&id).cloned() else { return Past::default() };
         let ix = ix.read().unwrap();
         let key = (id, ix.epoch(), ix.version(), ix.len());
         let cached = self.history.past.lock().unwrap().as_ref().filter(|(k, _)| *k == key).map(|(_, m)| m.clone());
         let months = cached.unwrap_or_else(|| {
             let totals = self.space_totals(&d, &ix, "", None);
             let rel: Vec<String> = tracked_folders(&ix, &totals, d.total_bytes).into_iter().map(|(p, _)| p).collect();
-            let months = Arc::new(past(&ix, &rel));
+            let months = Arc::new(past(&ix, &rel, now_ms()));
             *self.history.past.lock().unwrap() = Some((key, months.clone()));
             months
         });
         drop(ix);
         let hidden = self.hidden_for(&d, sid, elevated, own_hidden);
-        months
+        let shown = months
+            .months
             .iter()
             .map(|m| {
                 let mut folders: Vec<(String, u64)> =
                     m.folders.iter().map(|(p, b)| (full(&d.last_mount_point, p.clone()), *b)).collect();
                 hide(&mut folders, &hidden);
-                PastMonth { month_ms: m.month_ms, folders }
+                PastMonth { month_ms: m.month_ms, folders, days: m.days.clone() }
             })
+            .collect();
+        Past { months: shown, ..*months }
+    }
+
+    /// `HistoryInside`: the deepest folders inside `path` where files that arrived in [`from_ms`, `to_ms`) landed, at most 6.
+    /// Nothing for a folder in, or a result inside, another user's hidden folders. Loads the drive's index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn history_inside(
+        &self,
+        id: DeviceId,
+        path: &str,
+        from_ms: i64,
+        to_ms: i64,
+        sid: &str,
+        elevated: bool,
+        own_hidden: &[String],
+    ) -> Vec<(String, u64)> {
+        let Some(d) = self.own_drive(id) else { return Vec::new() };
+        let hidden = self.hidden_for(&d, sid, elevated, own_hidden);
+        if hidden.iter().any(|h| inside(path, h)) {
+            return Vec::new();
+        }
+        self.ensure_loaded(&[id], "history of a folder");
+        let Some(ix) = self.indexes.read().unwrap().get(&id).cloned() else { return Vec::new() };
+        let ix = ix.read().unwrap();
+        let mount = &d.last_mount_point;
+        let root = if path.trim_end_matches('\\').eq_ignore_ascii_case(mount_prefix(mount)) {
+            None
+        } else {
+            match ix.find_folders(mount, &[path]).pop().flatten() {
+                Some(r) => Some(r),
+                None => return Vec::new(),
+            }
+        };
+        landed(&ix, root, from_ms, to_ms, 6)
+            .into_iter()
+            .map(|(r, b)| (ix.full_path(r, mount), b))
+            .filter(|(p, _)| !hidden.iter().any(|h| inside(p, h)))
             .collect()
+    }
+
+    /// `HistoryDay`: where the files that arrived in `[from_ms, to_ms)` landed (at most 6 folders) and the 50 biggest of
+    /// them, without anything inside another user's hidden folders. Loads the drive's index.
+    pub fn history_day(
+        &self,
+        id: DeviceId,
+        from_ms: i64,
+        to_ms: i64,
+        sid: &str,
+        elevated: bool,
+        own_hidden: &[String],
+    ) -> (Vec<(String, u64)>, Vec<ResultRow>) {
+        let Some(d) = self.own_drive(id) else { return (Vec::new(), Vec::new()) };
+        let hidden = self.hidden_for(&d, sid, elevated, own_hidden);
+        self.ensure_loaded(&[id], "history of a day");
+        let Some(ix) = self.indexes.read().unwrap().get(&id).cloned() else { return (Vec::new(), Vec::new()) };
+        let ix = ix.read().unwrap();
+        let mount = &d.last_mount_point;
+        let folders = landed(&ix, None, from_ms, to_ms, 6)
+            .into_iter()
+            .map(|(r, b)| (ix.full_path(r, mount), b))
+            .filter(|(p, _)| !hidden.iter().any(|h| inside(p, h)))
+            .collect();
+        let devs = [SearchDevice { device: &d, index: &ix, mount, online: true, pc: "" }];
+        let files = arrived(&ix, from_ms, to_ms, 50)
+            .into_iter()
+            .map(|row| materialize(&devs, Hit { dev: 0, row }))
+            .filter(|f| !hidden.iter().any(|h| inside(&f.full_path, h)))
+            .collect();
+        (folders, files)
     }
 
     /// The device when it is a drive of this PC that history covers.
@@ -428,11 +503,40 @@ mod tests {
         assert!(plain.gone.is_empty() && admin.gone.len() == 1);
         assert!(admin.folders[0].folders.iter().any(|(p, _)| p == "T:\\Users\\bob"));
         assert_eq!(total(&plain), total(&admin), "bob's bytes moved to the rest");
-        let months = state.history_past(id, "S-1", false, &hidden);
+        let months = state.history_past(id, "S-1", false, &hidden).months;
         assert!(!months.is_empty());
         assert!(months.iter().flat_map(|m| &m.folders).all(|(p, _)| !p.to_lowercase().contains("bob")));
-        let months = state.history_past(id, "S-1", true, &[]);
+        let months = state.history_past(id, "S-1", true, &[]).months;
         assert!(months.iter().flat_map(|m| &m.folders).any(|(p, _)| p == "T:\\Users\\bob"));
+        // Inside a folder: bob's sub-folder is left out for a plain client, and his folder itself answers nothing.
+        let inside_users = |elevated, hidden: &[String]| state.history_inside(id, "T:\\Users", 0, i64::MAX, "S-1", elevated, hidden);
+        let mut all = inside_users(true, &[]);
+        all.sort();
+        assert_eq!(all, [("T:\\Users\\bob".to_string(), 2 * GIB), ("T:\\Users\\me".to_string(), 2 * GIB)]);
+        assert_eq!(inside_users(false, &hidden), [("T:\\Users\\me".to_string(), 2 * GIB)]);
+        assert!(state.history_inside(id, "T:\\Users\\bob", 0, i64::MAX, "S-1", false, &hidden).is_empty());
+        let drive: Vec<String> = state.history_inside(id, "T:\\", 0, i64::MAX, "S-1", true, &[]).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(drive, ["T:\\Users", "T:\\Games"], "the drive: Users stays (split half and half), Games");
+        assert!(state.history_inside(id, "T:\\Nope", 0, i64::MAX, "S-1", true, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_day_lists_its_biggest_files_without_another_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = open(dir.path());
+        let id = own_device(&state);
+        let hidden = vec!["T:\\Users\\bob".to_string()];
+        let day = |from, to, elevated, hidden: &[String]| state.history_day(id, from, to, "S-1", elevated, hidden);
+        let (folders, files) = day(0, i64::MAX, true, &[]);
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["m.bin", "b.bin", "big.bin", "small.bin"], "largest first, ties by row");
+        assert_eq!(files[0].full_path, "T:\\Users\\me\\m.bin");
+        assert_eq!(folders.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["T:\\Users", "T:\\Games"]);
+        let (folders, files) = day(0, i64::MAX, false, &hidden);
+        assert!(files.iter().all(|f| f.name != "b.bin") && files.len() == 3);
+        assert!(folders.iter().all(|(p, _)| !p.to_lowercase().contains("bob")));
+        assert!(day(0, 1_700_000_000_000, true, &[]).1.is_empty(), "the window's end is exclusive");
+        assert_eq!(day(1_700_000_000_000, 1_700_000_000_001, true, &[]).1.len(), 4);
     }
 
     #[test]
@@ -447,7 +551,7 @@ mod tests {
         assert_eq!(state.history_get(fresh, 0, "", true, &[]), DriveHistory::default(), "unknown device");
         state.registry.write().unwrap().get_mut(old).unwrap().indexed_by_host = uuid::Uuid::new_v4();
         assert_eq!(state.history_get(old, 0, "", true, &[]), DriveHistory::default(), "another PC's drive");
-        assert!(state.history_past(old, "", true, &[]).is_empty());
+        assert!(state.history_past(old, "", true, &[]).months.is_empty());
     }
 
     #[test]
@@ -468,8 +572,26 @@ mod tests {
         store.record_fill(id, 1000, 100, 108 * H + 5, true);
         assert_eq!(store.read(id).fill.len(), 3, "a connect with a changed fill counts");
         store.record_fill(id, 1000, 100, 50 * H, true);
-        assert_eq!(store.read(id).fill.len(), 3, "a clock jump back is dropped");
+        assert_eq!(store.read(id).fill.len(), 4, "a clock jump back goes in its place, so nothing stops");
         assert!(store.read(id).fill.windows(2).all(|w| w[0].time_ms <= w[1].time_ms));
+    }
+
+    #[test]
+    fn a_snapshot_from_a_clock_set_ahead_does_not_stop_the_daily_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let store = HistoryStore::new(dir.path());
+        store.record_folders(id, vec![], 900 * DAY_MS);
+        for day in [10, 11] {
+            // a fresh store each day, as after a restart, reads the newest snapshot from the file
+            let store = HistoryStore::new(dir.path());
+            assert!(store.snapshot_due(id, day * DAY_MS + H), "day {day} is due");
+            store.record_folders(id, vec![], day * DAY_MS + H);
+            assert!(!store.snapshot_due(id, day * DAY_MS + 2 * H), "and done once taken");
+            assert!(!HistoryStore::new(dir.path()).snapshot_due(id, day * DAY_MS + 3 * H), "also after a restart");
+        }
+        let days: Vec<i64> = store.read(id).folders.iter().map(|s| s.day_ms / DAY_MS).collect();
+        assert_eq!(days, [10, 11, 900]);
     }
 
     #[test]
@@ -479,7 +601,7 @@ mod tests {
         let id = crate::monitor::register_volume(&state, &volume());
         state.replace_index(id, synth_index(10, 1));
         assert_eq!(state.history_get(id, 0, "", true, &[]), DriveHistory::default());
-        assert!(state.history_past(id, "", true, &[]).len() < 10_000);
+        assert!(state.history_past(id, "", true, &[]).months.len() < 10_000);
         assert!(!dir.path().join("history").exists(), "reading writes nothing");
     }
 }

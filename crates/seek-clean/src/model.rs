@@ -13,6 +13,8 @@ pub enum Why {
     Leftover,
     Uninstall,
     StaleData,
+    /// A file the user ticked in a day of the Overview. Judged like a duplicate copy.
+    Picked,
 }
 
 /// Why an item cannot be removed. `NoRecycleBin`, `BinFull`, `PathTooLong`, `UnsupportedPath` and
@@ -88,6 +90,9 @@ pub enum Candidate {
     /// Seek's own stale file in ProgramData. Needs admin.
     #[serde(rename_all = "camelCase")]
     StaleFile { path: PathBuf },
+    /// A file the user ticked in a day of the Overview. Always a file, never needs admin.
+    #[serde(rename_all = "camelCase")]
+    Picked { path: PathBuf },
     /// A file on a linked PC. Always refused, kept here so the rule has one place.
     #[serde(rename_all = "camelCase")]
     LinkedPc { path: String },

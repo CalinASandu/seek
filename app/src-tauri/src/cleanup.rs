@@ -10,7 +10,7 @@
 //! - The app holds no index. The service's rows are turned into path lists page by page, and
 //!   released once `dupes::scan` has them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -30,7 +30,7 @@ use seek_clean::paths::canon;
 use seek_clean::remember::{self, Remembered};
 use seek_clean::protect::Places;
 use seek_clean::recycle::ShellRecycler;
-use seek_core::{Device, DeviceId, DeviceState, HostId};
+use seek_core::{Device, DeviceId, DeviceState, HostId, ResultRow};
 use seek_ipc::{Request, Response, SizeGroup, StaleFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -349,6 +349,8 @@ pub enum PrepareRequest {
         app_id: Option<String>,
     },
     Stale { ids: Vec<u32> },
+    /// Files the user ticked in a day of the Overview, by the ids `day_files` gave them.
+    Picked { ids: Vec<u32> },
 }
 
 /// Each group becomes one `Duplicates` of its local copies (locked ones included: they count as
@@ -520,6 +522,72 @@ pub fn resolve_rows(
         _ => return Err("Seek can only remove folders from the Leftovers list this way.".to_string()),
     };
     ids.iter().map(|id| listing.get(id).cloned().ok_or_else(|| NOT_LISTED.to_string())).collect()
+}
+
+/// How many listed files the window can still ask to remove.
+const PICKED_KEPT: usize = 2000;
+
+/// The files of the days the window has opened: id -> path. An id from the last few listings still
+/// resolves, so a review opened from an older list works. Only files are kept, never a folder.
+#[derive(Default)]
+pub struct PickedStore {
+    next: u32,
+    kept: VecDeque<(u32, PathBuf)>,
+}
+
+impl PickedStore {
+    /// Gives each file row an id and remembers its path; folders get none and are never kept.
+    pub fn remember(&mut self, rows: &[ResultRow]) -> Vec<Option<u32>> {
+        let ids = rows
+            .iter()
+            .map(|r| {
+                (!r.is_dir).then(|| {
+                    self.next += 1;
+                    self.kept.push_back((self.next, PathBuf::from(&r.full_path)));
+                    self.next
+                })
+            })
+            .collect();
+        while self.kept.len() > PICKED_KEPT {
+            self.kept.pop_front();
+        }
+        ids
+    }
+
+    pub fn resolve(&self, ids: &[u32]) -> Result<Vec<Candidate>, String> {
+        ids.iter()
+            .map(|id| match self.kept.iter().find(|(k, _)| k == id) {
+                Some((_, path)) => Ok(Candidate::Picked { path: path.clone() }),
+                None => Err("Seek hasn't listed that file. Open the day again, then review it.".to_string()),
+            })
+            .collect()
+    }
+}
+
+/// One day of an own drive: its busiest folders and its largest new files. Each file gets an id
+/// the window can ask to remove by; the path stays here.
+#[tauri::command]
+pub async fn day_files(clean: Clean<'_>, link: State<'_, Arc<ServiceLink>>, device_id: DeviceId, from_ms: i64, to_ms: i64) -> Result<Value, String> {
+    let (folders, files) = match link.request(Request::HistoryDay { device_id, from_ms, to_ms }).await? {
+        Response::HistoryDay { folders, files } => (folders, files),
+        other => return Err(unexpected(other)),
+    };
+    let ids = clean.picked.lock().unwrap_or_else(|e| e.into_inner()).remember(&files);
+    Ok(day_json(folders, files, ids))
+}
+
+/// The day as the window gets it: file rows (camelCase) with their ids; a folder row has no id.
+fn day_json(folders: Vec<(String, u64)>, files: Vec<ResultRow>, ids: Vec<Option<u32>>) -> Value {
+    let files: Vec<Value> = files
+        .iter()
+        .zip(ids)
+        .filter_map(|(row, id)| {
+            let mut v = serde_json::to_value(row).ok()?;
+            v.as_object_mut()?.insert("id".into(), json!(id?));
+            Some(v)
+        })
+        .collect();
+    json!({ "folders": folders, "files": files })
 }
 
 /// Seek's own stale files are asked of the service again. One a drive has since taken over, or that
@@ -865,6 +933,8 @@ pub struct CleanState {
     /// The uninstallers this run has started. Lives as long as the app, hidden window or not.
     uninstalls: Uninstalls,
     shared: Arc<Shared>,
+    /// The files `day_files` last listed, by id: the only files a `Picked` request can name.
+    picked: Mutex<PickedStore>,
     /// Sends events to the window; set once the app exists.
     emit: Mutex<Option<Arc<Emit>>>,
     /// Removals and put-backs in flight, so Quit can wait for them (and their history write).
@@ -899,6 +969,7 @@ impl Default for CleanState {
             uninstall_listed: Mutex::new(HashMap::new()),
             uninstalls: Uninstalls::default(),
             shared: Arc::new(Shared::default()),
+            picked: Mutex::new(PickedStore::default()),
             emit: Mutex::new(None),
             busy: Mutex::new(Busy::default()),
             idle: Condvar::new(),
@@ -1205,6 +1276,7 @@ pub async fn clean_prepare(clean: Clean<'_>, link: State<'_, Arc<ServiceLink>>, 
             let uninstalls = clean.uninstall_listed.lock().unwrap_or_else(|e| e.into_inner());
             resolve_rows(why, app_id.as_deref(), &ids, &leftovers, &uninstalls)?
         }
+        PrepareRequest::Picked { ids } => clean.picked.lock().unwrap_or_else(|e| e.into_inner()).resolve(&ids)?,
         PrepareRequest::Stale { ids } => {
             let found = resolve_rows(Why::Leftover, None, &ids, &clean.listed.lock().unwrap_or_else(|e| e.into_inner()), &HashMap::new())?;
             if !found.iter().all(|c| matches!(c, Candidate::StaleFile { .. })) {

@@ -56,3 +56,14 @@ export function splitPath(folder: string): { head: string; tail: string } {
   if (parts.length <= 3) return { head: "", tail: folder };
   return { head: parts.slice(0, -2).join("\\") + "\\", tail: parts.slice(-2).join("\\") };
 }
+
+/** "C:\Users\me\Docs" splits into its last name ("Docs") and the folder around it. */
+export function lastName(path: string): { name: string; parent: string } {
+  const parts = path.replace(/\\+$/, "").split("\\");
+  return { name: parts[parts.length - 1] || path, parent: parts.slice(0, -1).join("\\") };
+}
+
+/** "C:\Users\me\AppData" becomes "in AppData"; a drive's own folder ("C:") stays as it is. */
+export function shortParent(parent: string): string {
+  return parent.includes("\\") ? `in ${parent.slice(parent.lastIndexOf("\\") + 1)}` : parent;
+}

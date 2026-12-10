@@ -111,6 +111,7 @@ fn state_with(core: Arc<Core>) -> CleanState {
         core: Mutex::new(Some(core)),
         listed: Mutex::new(Default::default()),
         uninstall_listed: Mutex::new(Default::default()),
+        picked: Mutex::new(Default::default()),
         uninstalls: Uninstalls::default(),
         shared: Arc::new(Shared::default()),
         emit: Mutex::new(None),
@@ -1201,4 +1202,46 @@ fn quit_waits_for_a_removal_in_flight_then_refuses_new_ones() {
     assert!(took < Duration::from_secs(10), "{took:?}");
     // Nothing in flight at all: Quit does not wait.
     assert!(state_with(idle_core()).finish_in_flight(Duration::from_secs(30)));
+}
+
+// ---- the files of a day the user ticks ------------------------------------------------------------
+
+#[test]
+fn a_listed_file_resolves_to_a_picked_candidate_and_an_unknown_id_is_refused() {
+    let mut store = PickedStore::default();
+    let ids = store.remember(&[row(1, r"D:\a\one.bin", 5), row(1, r"D:\a\two.bin", 6)]);
+    let (one, two) = (ids[0].unwrap(), ids[1].unwrap());
+    assert_ne!(one, two);
+    assert_eq!(
+        store.resolve(&[two, one]).unwrap(),
+        vec![Candidate::Picked { path: PathBuf::from(r"D:\a\two.bin") }, Candidate::Picked { path: PathBuf::from(r"D:\a\one.bin") }]
+    );
+    let err = store.resolve(&[one, 999]).unwrap_err();
+    assert_eq!(err, "Seek hasn't listed that file. Open the day again, then review it.");
+}
+
+#[test]
+fn ids_from_an_older_listing_resolve_while_kept_and_a_folder_row_is_never_stored() {
+    let mut store = PickedStore::default();
+    let first = store.remember(&[row(1, r"D:\a\old.bin", 1)])[0].unwrap();
+    let mut dir = row(1, r"D:\a\sub", 0);
+    dir.is_dir = true;
+    let second = store.remember(&[dir, row(1, r"D:\a\new.bin", 1)]);
+    assert_eq!(second[0], None, "a folder gets no id");
+    assert!(store.resolve(&[first, second[1].unwrap()]).is_ok(), "the older listing still resolves");
+    // Past the cap the oldest go first.
+    let many: Vec<ResultRow> = (0..PICKED_KEPT).map(|i| row(1, &format!(r"D:\a\{i}.bin"), 1)).collect();
+    let newest = store.remember(&many);
+    assert!(store.resolve(&[first]).is_err());
+    assert!(store.resolve(&[newest[PICKED_KEPT - 1].unwrap()]).is_ok());
+    assert_eq!(store.kept.len(), PICKED_KEPT);
+}
+
+#[test]
+fn the_day_goes_to_the_window_with_ids_and_camel_case_rows() {
+    let day = day_json(vec![(r"D:\a".into(), 11)], vec![row(1, r"D:\a\one.bin", 5)], vec![Some(7)]);
+    assert_eq!(day["folders"], json!([[r"D:\a", 11]]));
+    assert_eq!(day["files"][0]["id"], 7);
+    assert_eq!(day["files"][0]["fullPath"], r"D:\a\one.bin");
+    assert_eq!(day["files"][0]["isDir"], false);
 }

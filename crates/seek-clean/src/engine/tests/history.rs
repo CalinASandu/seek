@@ -188,3 +188,31 @@ fn a_failed_admin_only_append_is_an_error_and_leaves_the_ordinary_entries_in_the
     assert!(r.history_error.as_deref().unwrap().contains("weren't recorded"), "{:?}", r.history_error);
     assert_eq!(r.history_note, None);
 }
+
+#[test]
+fn a_ticked_file_is_recycled_recorded_and_never_needs_admin() {
+    let mut env = Env::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let hist = Arc::new(History::open(dir.path().join("cleanup-history.json")));
+    env.engine = env.engine.with_history(hist.clone());
+    let a = env.file("users/me/docs/a.bin", b"aa");
+    let pf = env.file("pf/app/b.bin", b"bb");
+    let folder = env.p("users/me/docs");
+    let prep = env.engine.prepare(
+        vec![Candidate::Picked { path: a.clone() }, Candidate::Picked { path: pf }, Candidate::Picked { path: folder }],
+        &[],
+    );
+    assert_eq!(prep.items[0].why, Why::Picked);
+    assert_eq!((prep.items[0].lock, prep.items[0].needs_admin), (None, false));
+    assert_eq!(prep.items[1].lock, Some(Lock::ProgramFiles));
+    assert_eq!(prep.items[2].lock, Some(Lock::UnsupportedPath), "a folder is not a file");
+    let r = env.engine.commit(&prep.token, &[0], &[]).unwrap();
+    assert!(is_moved(&r, 0) && !a.exists());
+    assert!(env.elev.calls.lock().unwrap().is_empty(), "never sent to the admin step");
+    let got = hist.list();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].why, Why::Picked);
+    let json = serde_json::to_string(&got[0]).unwrap();
+    assert!(json.contains("\"picked\""), "{json}");
+    assert_eq!(serde_json::from_str::<crate::history::Entry>(&json).unwrap().why, Why::Picked);
+}

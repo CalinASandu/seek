@@ -147,6 +147,9 @@ fn a_path_outside_program_files_and_seek_data_is_refused() {
     // A duplicate is never an admin job, even inside Program Files.
     let inside = env.folder("pf/App");
     assert!(env.check(&env.item(0, &inside, Why::Duplicate)).is_err());
+    // Nor is a file the user ticked: it never goes to the admin step.
+    let ticked = env.file("pf/App/a.txt", b"x");
+    assert!(env.check(&env.item(0, &ticked, Why::Picked)).is_err());
     assert_eq!(env.check(&env.item(0, &inside, Why::Leftover)), Ok(()));
 }
 

@@ -218,6 +218,10 @@ impl Engine {
                     let s = ReviewItem::seed(text(path), Why::Uninstall, false, None, level, reasons);
                     self.add(&mut built, s, &ctx);
                 }
+                Candidate::Picked { path } => {
+                    let s = ReviewItem::seed(text(path), Why::Picked, false, None, None, vec![]);
+                    self.add(&mut built, s, &ctx);
+                }
                 Candidate::StaleFile { path } => {
                     let s = ReviewItem::seed(text(path), Why::StaleData, false, None, None, vec![]);
                     self.add(&mut built, s, &ctx);

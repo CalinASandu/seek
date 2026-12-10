@@ -1,6 +1,6 @@
 # Seek — Status & Next Steps
 
-_Last updated: 2026-11-20 (Decimator tried by the user in the real window: works well; slimming it next). Read this first when starting a new session in this repo._
+_Last updated: 2026-12-10 (v0.2.0 released: Day by day, history and Decimator fixes). Read this first when starting a new session in this repo._
 
 ## Where we are
 
@@ -127,7 +127,7 @@ devices, a results page, save/load, a live-change batch, real scans (`--scan D:\
 peak memory is its own) and service round trips (`--remote`). `--json` saves, `--compare` prints deltas.
 `perf.ps1` saves to `perf-results\` (git-ignored) and compares with the previous run automatically.
 
-**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.1.0_x64-setup.exe` (3.6 MB).
+**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.2.0_x64-setup.exe`.
 Per-machine (Program Files — the SYSTEM service must not live in a user-writable folder). Hooks
 (`app/src-tauri/windows/hooks.nsh`): stop the service before files are replaced, `seek-service install`
 after (now idempotent: updates an existing registration), `seek-service uninstall` on uninstall; the index in
@@ -434,6 +434,14 @@ saved or announced.
    drive's own fill curve is drawn faintly across the band. Warm-tinted neutrals, no glow blobs, grain or staged entrances.
    Checks: `cargo test --workspace` pass, clippy clean, `pnpm test` 180, `pnpm build`. **Still open (user):** the real window
    after `Rebuild Seek.bat` (numbers vs Explorer, `seek memory` idle) and the Decimator real-window check in item 1.
+   **Day by day + fixes (2026-12-09/10), released as v0.2.0:** bars per day/week (`DayBars.tsx`) with a window
+   of about six months of weeks (a month of days), Earlier/Later and sideways scrolling; a grey "No date" bar for files whose
+   dates can't be right (before 1990 or in the future, `EARLIEST_TRUSTED_MS`); the rebuilt past starts after a drive's last
+   six-month quiet stretch (`active_from` in seek-core, so every chart and list agrees); a bar opens its week (`DayPanel.tsx`,
+   `HistoryDay`), Where it went follows the selected week (`Mover.tsx`, `HistoryInside` with `to_ms`, protocol v8); the Overview
+   leftovers card counts what the Leftovers tab counts (`likelyLeftovers`), and "Probably still in use" shows its size;
+   history never stops after the clock was once set ahead (samples go in time order, future ones are hidden until their time,
+   nothing is deleted). Release build: no browser right-click menu, F5, Ctrl+R or Ctrl+P. Checks: 848 Rust, 188 UI tests.
 3. **Open a file on another PC**, through the hub only is fine.
 4. **Smart delete suggestions** (the user's top priority feature): rank what is safe to remove: caches, build outputs, old
    downloads, big files untouched for a long time. Proposed: local rules + scoring first, inside the Decimator and through its
