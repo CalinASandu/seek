@@ -374,81 +374,31 @@ pub fn is_running(folder: Option<&Path>, running_exes: &[String]) -> bool {
 
 // ---- dates and sizes ----------------------------------------------------------------------------------
 
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-const DAY_MS: i64 = 86_400_000;
-
-/// `YYYYMMDD` as epoch milliseconds at local midnight. `local_to_utc` turns "milliseconds of
-/// local wall-clock time, counted as if it were UTC" into real UTC milliseconds. Anything that
-/// is not a real date gives `None`.
-pub fn install_date_ms(value: &str, local_to_utc: &dyn Fn(i64) -> Option<i64>) -> Option<i64> {
+/// `YYYYMMDD` as epoch milliseconds at local midnight, through Windows' own date and time-zone
+/// rules. Anything that is not a real date gives `None`.
+pub fn install_date_ms(value: &str) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
     let v = value.trim();
     if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let (y, m, d): (i64, i64, i64) = (v[..4].parse().ok()?, v[4..6].parse().ok()?, v[6..].parse().ok()?);
-    if !(1980..=2200).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+    let (y, m, d): (u16, u16, u16) = (v[..4].parse().ok()?, v[4..6].parse().ok()?, v[6..].parse().ok()?);
+    if !(1980..=2200).contains(&y) {
         return None;
     }
-    local_to_utc(days_from_civil(y, m, d) * DAY_MS)
-}
-
-fn local_to_utc_ms(naive_ms: i64) -> Option<i64> {
-    use windows::Win32::Foundation::SYSTEMTIME;
-    use windows::Win32::System::Time::TzSpecificLocalTimeToSystemTime;
-    let days = naive_ms.div_euclid(DAY_MS);
-    let ms_of_day = naive_ms.rem_euclid(DAY_MS);
-    let (y, m, d) = civil_from_days(days);
-    let local = SYSTEMTIME {
-        wYear: y as u16,
-        wMonth: m as u16,
-        wDayOfWeek: 0,
-        wDay: d as u16,
-        wHour: (ms_of_day / 3_600_000) as u16,
-        wMinute: (ms_of_day / 60_000 % 60) as u16,
-        wSecond: (ms_of_day / 1000 % 60) as u16,
-        wMilliseconds: (ms_of_day % 1000) as u16,
-    };
-    let mut utc = SYSTEMTIME::default();
-    // SAFETY: both pointers are valid SYSTEMTIMEs; a null zone means the current one.
-    unsafe { TzSpecificLocalTimeToSystemTime(None, &local, &mut utc) }.ok()?;
-    let day = days_from_civil(i64::from(utc.wYear), i64::from(utc.wMonth), i64::from(utc.wDay));
-    Some(
-        day * DAY_MS
-            + i64::from(utc.wHour) * 3_600_000
-            + i64::from(utc.wMinute) * 60_000
-            + i64::from(utc.wSecond) * 1000
-            + i64::from(utc.wMilliseconds),
-    )
+    let local = SYSTEMTIME { wYear: y, wMonth: m, wDay: d, ..Default::default() };
+    let (mut utc, mut file) = (SYSTEMTIME::default(), FILETIME::default());
+    // SAFETY: every pointer is a valid SYSTEMTIME or FILETIME; a null zone means the current one.
+    // Windows refuses a month or day that does not exist (February 30).
+    unsafe {
+        SystemTimeToFileTime(&local, &mut file).ok()?;
+        TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut file).ok()?;
+    }
+    let ticks = (u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime);
+    // FILETIME counts 100 ns from 1601; 11 644 473 600 000 ms is 1601 to 1970.
+    i64::try_from(ticks / 10_000).ok()?.checked_sub(11_644_473_600_000)
 }
 
 /// `EstimatedSize` is in KB. Missing is 0.
@@ -477,7 +427,6 @@ pub fn found_apps(
     places: &Places,
     running_exes: &[String],
     ctx: &Ctx,
-    local_to_utc: &dyn Fn(i64) -> Option<i64>,
 ) -> Vec<FoundApp> {
     let mut entries: Vec<RawEntry> = entries.into_iter().filter(is_listed).collect();
     // "64" sorts after "32", so reversing puts the 64-bit view first; the sort is stable.
@@ -503,7 +452,7 @@ pub fn found_apps(
             publisher: e.publisher.trim().to_string(),
             version: e.display_version.trim().to_string(),
             size: size_bytes(e.estimated_size_kb),
-            install_date: install_date_ms(&e.install_date, local_to_utc),
+            install_date: install_date_ms(&e.install_date),
             icon: None,
             running: is_running(found.as_ref().map(|f| f.path.as_path()), running_exes),
             folder_guessed: found.as_ref().is_some_and(|f| f.source != FolderSource::InstallLocation),
@@ -523,9 +472,8 @@ pub fn rows(
     places: &Places,
     running_exes: &[String],
     ctx: &Ctx,
-    local_to_utc: &dyn Fn(i64) -> Option<i64>,
 ) -> Vec<AppRow> {
-    found_apps(entries, places, running_exes, ctx, local_to_utc).into_iter().map(|f| f.row).collect()
+    found_apps(entries, places, running_exes, ctx).into_iter().map(|f| f.row).collect()
 }
 
 /// What `list()` gives for `id`, with the entry and command: `None` if the id is malformed or the
@@ -539,14 +487,14 @@ pub fn found_by_id(id: &str) -> Option<FoundApp> {
         return None;
     }
     let running = claims::running_exes();
-    with_real_ctx(|ctx| found_apps(entries, &places, &running, ctx, &local_to_utc_ms)).into_iter().find(|f| f.row.id == id)
+    with_real_ctx(|ctx| found_apps(entries, &places, &running, ctx)).into_iter().find(|f| f.row.id == id)
 }
 
 /// The rows for these entries on this PC: no icons, and nothing counted as running (the caller
 /// has no process list).
 pub fn from_entries(entries: Vec<RawEntry>) -> Vec<AppRow> {
     match Places::from_system() {
-        Ok(places) => with_real_ctx(|ctx| rows(entries, &places, &[], ctx, &local_to_utc_ms)),
+        Ok(places) => with_real_ctx(|ctx| rows(entries, &places, &[], ctx)),
         Err(_) => Vec::new(),
     }
 }
@@ -568,7 +516,7 @@ fn list_with(with_icons: bool) -> Result<Vec<AppRow>, String> {
         } else {
             HashMap::new()
         };
-        let mut out = rows(entries, &places, &running, ctx, &local_to_utc_ms);
+        let mut out = rows(entries, &places, &running, ctx);
         for r in &mut out {
             r.icon = sources
                 .get(&r.id)

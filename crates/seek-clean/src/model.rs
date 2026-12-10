@@ -13,6 +13,8 @@ pub enum Why {
     Leftover,
     Uninstall,
     StaleData,
+    /// A file the user ticked in a day of the Overview. Judged like a duplicate copy.
+    Picked,
 }
 
 /// Why an item cannot be removed. `NoRecycleBin`, `BinFull`, `PathTooLong`, `UnsupportedPath` and
@@ -88,16 +90,26 @@ pub enum Candidate {
     /// Seek's own stale file in ProgramData. Needs admin.
     #[serde(rename_all = "camelCase")]
     StaleFile { path: PathBuf },
+    /// A file the user ticked in a day of the Overview. Always a file, never needs admin.
+    #[serde(rename_all = "camelCase")]
+    Picked { path: PathBuf },
     /// A file on a linked PC. Always refused, kept here so the rule has one place.
     #[serde(rename_all = "camelCase")]
     LinkedPc { path: String },
 }
 
+/// One reviewed item: what the review sheet shows and what a commit compares the disk with. The
+/// admin step receives it too (without the sheet-only fields), as the approved record to check
+/// against, so the window and the elevated process judge the same thing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewItem {
     pub id: u32,
     pub path: String,
+    /// Volume serial and file ID when reviewed: the same size and time are not enough to be the
+    /// same file. `None` never matches, so such an item is never removed.
+    #[serde(default)]
+    pub file_id: Option<(u32, u64)>,
     pub size: u64,
     pub modified_ms: i64,
     pub is_dir: bool,
@@ -134,12 +146,26 @@ pub struct ItemOutcome {
     pub outcome: Outcome,
 }
 
+/// A moved item as Recently removed holds it, so Put back can name it without searching.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Recorded {
+    /// The history entry's id.
+    pub id: String,
+    pub path: String,
+    /// The admin step moved it: Put back can't restore it, the Recycle Bin can.
+    pub needs_admin: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitResult {
     pub items: Vec<ItemOutcome>,
     pub moved_bytes: u64,
     pub stopped_early: Option<String>,
+    /// The moved items that did reach Recently removed. Empty when nothing could be recorded.
+    #[serde(default)]
+    pub recorded: Vec<Recorded>,
     /// Why Recently removed couldn't record this commit; the items were moved all the same.
     #[serde(default)]
     pub history_error: Option<String>,
@@ -151,27 +177,19 @@ pub struct CommitResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct JobItem {
-    pub id: u32,
-    pub path: String,
-    pub size: u64,
-    pub modified_ms: i64,
-    pub why: Why,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct ElevatedJob {
     pub user_sid: String,
     /// The window's process id, so the elevated copy can check who started it. 0 when missing.
     #[serde(default)]
     pub window_pid: u32,
-    pub items: Vec<JobItem>,
+    pub items: Vec<ReviewItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DupCopy {
+    /// Names the copy within its group, for as long as the scan's results are kept.
+    pub id: u32,
     pub path: String,
     pub device_id: String,
     pub size: u64,
@@ -183,6 +201,8 @@ pub struct DupCopy {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DupGroup {
+    /// The scan that found it: a request for a group of an older scan is refused.
+    pub scan: u64,
     pub id: u32,
     pub name: String,
     pub size: u64,
@@ -193,6 +213,8 @@ pub struct DupGroup {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LeftoverRow {
+    /// Set when the app lists the row; a review asks for the row by it. 0 until then.
+    pub id: u32,
     pub path: String,
     pub parent: String,
     pub size: u64,
@@ -251,6 +273,7 @@ mod tests {
     #[test]
     fn dup_copy_fields_are_camel_case() {
         let c = DupCopy {
+            id: 0,
             path: "c:\\a".into(),
             device_id: "d".into(),
             size: 1,

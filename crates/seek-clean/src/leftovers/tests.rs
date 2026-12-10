@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::claims::InstalledNames;
-use crate::facts::RealFacts;
 use crate::model::Level;
 use crate::paths::make_junction;
 
@@ -320,8 +319,7 @@ fn nothing_is_called_safe() {
     for t in &seen {
         assert!(!t.to_lowercase().contains("safe"), "{t}");
     }
-    // The facts argument is part of the signature even though the walk reads the disk itself.
-    let all = scan(&w.places, &Claims::default(), &installed, &RealFacts, &NoIndex);
+    let all = scan(&w.places, &Claims::default(), &installed, &NoIndex);
     assert_eq!(all.len(), rows.len());
 }
 

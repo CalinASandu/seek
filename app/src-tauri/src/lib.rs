@@ -131,8 +131,8 @@ pub fn clean_elevated_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
     let Some(name) = pipe_name.to_str().filter(|n| seek_clean::elevated::pipe::name_ok(n)) else {
         return Some(2);
     };
-    // First, before any place, claim or setting is read: the system folders from Windows and HKLM,
-    // checked against the environment, which is then overwritten with them.
+    // First, before any place, claim or setting is read: the system folders from Windows and HKLM.
+    // The environment is never used for them.
     let trusted = seek_clean::elevated::trust::establish();
     let protected = match &trusted {
         Ok(_) => settings::protected_paths_strict(),
@@ -215,6 +215,9 @@ pub fn run() {
             commands::space_tree,
             commands::space_largest,
             commands::space_types,
+            commands::history_get,
+            commands::history_past,
+            commands::history_inside,
             cleanup::clean_scan_start,
             cleanup::clean_scan_cancel,
             cleanup::clean_scan_faster,
@@ -226,6 +229,7 @@ pub fn run() {
             cleanup::clean_prepare,
             cleanup::clean_commit,
             cleanup::clean_history,
+            cleanup::day_files,
             cleanup::clean_put_back,
             cleanup::open_recycle_bin,
             cleanup::uninstall_start,

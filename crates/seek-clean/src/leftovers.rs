@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::claims::InstalledNames;
 use crate::confidence::{is_publisher_name, names_are_similar, score, Evidence};
-use crate::facts::{is_cloud, modified_ms, ClaimCheck, FileFacts, ATTR_DIRECTORY, ATTR_REPARSE};
+use crate::facts::{is_cloud, modified_ms, ClaimCheck, ATTR_DIRECTORY, ATTR_REPARSE};
 use crate::model::LeftoverRow;
 use crate::paths::canon;
 use crate::protect::{never_listed, Places};
@@ -105,36 +105,74 @@ fn keep_name(top: &mut Vec<String>, name: String) {
     }
 }
 
-/// Walks `root` on this thread, reading metadata only. `None` if anything in it can't be read,
-/// vanishes, or is a cloud placeholder: that folder is then left out of the list.
-pub fn walk(root: &Path) -> Option<Summary> {
-    let mut s = Summary::default();
-    let mut stack = vec![(root.to_path_buf(), true)];
-    while let Some((dir, top)) = stack.pop() {
+/// What a cloud placeholder inside a folder does to the walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnCloud {
+    /// The walk fails: the folder is left out, never judged (Leftovers).
+    Fail,
+    /// The walk goes on and notes it in `Summary::cloud` (sizes and the engine's locks).
+    Flag,
+}
+
+/// What one folder walk found: the totals and names of a [`Summary`], and the longest path inside.
+#[derive(Default)]
+pub(crate) struct Walked {
+    pub summary: Summary,
+    /// The longest path inside the folder, in UTF-16 units relative to it (`sub\file.txt` is 12), or
+    /// `None` for an empty folder. Links inside are counted but not entered.
+    pub longest: Option<usize>,
+}
+
+/// The one folder walk, on this thread, reading metadata only. Links are never entered or counted as
+/// files (a link counts as something being there, and its own change time counts); cloud entries
+/// are handled as `on_cloud` says. Returns `None` when anything can't be read or vanishes: an
+/// unknown folder is not one to judge or remove. What was found before that stays in `out`.
+pub(crate) fn walk_into(root: &Path, on_cloud: OnCloud, out: &mut Walked) -> Option<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let s = &mut out.summary;
+    // (folder, its path inside the root in UTF-16 units, 0 for the root)
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, dir_suffix)) = stack.pop() {
+        let top = dir_suffix == 0;
         for entry in std::fs::read_dir(&dir).ok()? {
             let entry = entry.ok()?;
             let md = entry.metadata().ok()?;
+            let name = entry.file_name();
+            let suffix = if top { name.encode_wide().count() } else { dir_suffix + 1 + name.encode_wide().count() };
+            out.longest = Some(out.longest.map_or(suffix, |l| l.max(suffix)));
             s.newest_ms = s.newest_ms.max(modified_ms(&md));
             if top {
-                keep_name(&mut s.top, entry.file_name().to_string_lossy().into_owned());
+                keep_name(&mut s.top, name.to_string_lossy().into_owned());
             }
-            match kind_of(md.file_attributes()) {
-                Kind::Cloud => return None,
-                Kind::Link => s.has_files = true,
-                Kind::Dir => {
-                    s.subfolders |= top;
-                    stack.push((entry.path(), false));
+            let attrs = md.file_attributes();
+            if is_cloud(attrs) {
+                if on_cloud == OnCloud::Fail {
+                    return None;
                 }
-                Kind::File => {
-                    s.has_files = true;
-                    s.files += 1;
-                    s.size = s.size.saturating_add(md.len());
-                    s.programs |= is_program(&entry.file_name());
-                }
+                s.cloud = true;
+            }
+            if attrs & ATTR_REPARSE != 0 {
+                s.has_files = true;
+            } else if attrs & ATTR_DIRECTORY != 0 {
+                s.subfolders |= top;
+                stack.push((entry.path(), suffix));
+            } else {
+                s.has_files = true;
+                s.files += 1;
+                s.size = s.size.saturating_add(md.len());
+                s.programs |= is_program(&name);
             }
         }
     }
-    Some(s)
+    Some(())
+}
+
+/// Walks `root` for the Leftovers scan. `None` if anything in it can't be read, vanishes, or is a
+/// cloud placeholder: that folder is then left out of the list.
+pub fn walk(root: &Path) -> Option<Summary> {
+    let mut w = Walked::default();
+    walk_into(root, OnCloud::Fail, &mut w)?;
+    Some(w.summary)
 }
 
 /// The evidence a folder's name, contents and age give. Pure.
@@ -250,6 +288,7 @@ pub(crate) fn scan_with(
         scored.push((
             total,
             LeftoverRow {
+                id: 0,
                 path: c.path.to_string_lossy().into_owned(),
                 parent: c.parent.to_string_lossy().into_owned(),
                 size: s.size,
@@ -268,13 +307,11 @@ pub(crate) fn scan_with(
 
 /// Lists the leftover candidates of this PC. Folder facts come from `index` where it knows the
 /// folder (Seek's own index, one question for all of them) and from one metadata walk where it
-/// doesn't. Reads only; the caller decides what to do with the rows. `facts` is not asked
-/// anything: it has no way to list a folder.
+/// doesn't. Reads only; the caller decides what to do with the rows.
 pub fn scan(
     places: &Places,
     claims: &dyn ClaimCheck,
     installed: &InstalledNames,
-    _facts: &dyn FileFacts,
     index: &dyn IndexFacts,
 ) -> Vec<LeftoverRow> {
     scan_with(places, claims, installed, unix_now_ms(), index, &walk).rows

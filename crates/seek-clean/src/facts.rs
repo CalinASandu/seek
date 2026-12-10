@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
@@ -15,18 +15,19 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
-use crate::model::{ItemOutcome, JobItem, Lock};
-use crate::paths::open_query;
+use crate::leftovers::{walk_into, OnCloud, Walked};
+use crate::model::{ItemOutcome, Lock, ReviewItem};
+use crate::paths::{drive_letter, open_query};
 
 pub trait Recycler: Send + Sync {
-    /// Per-item results in order. Stops at the first item it can't confirm in the bin.
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>>;
+    /// Recycles one path and returns its Recycle Bin location, or why it couldn't be confirmed there.
+    fn recycle(&self, path: &Path) -> Result<String, String>;
 }
 
 pub trait Elevator: Send + Sync {
     /// Removes these items with admin rights, one prompt for the whole call. The real elevator
     /// adds the user's SID itself.
-    fn run(&self, items: &[JobItem]) -> Result<AdminAnswer, String>;
+    fn run(&self, items: &[ReviewItem]) -> Result<AdminAnswer, String>;
 }
 
 /// What the admin step reports: an outcome per item it answered for, and why it stopped early.
@@ -43,8 +44,9 @@ pub trait FileFacts: Send + Sync {
     fn same_bytes(&self, a: &Path, b: &Path) -> Result<bool, String>;
     /// Volume serial and file ID.
     fn file_id(&self, path: &Path) -> Option<(u32, u64)>;
-    /// The pre-checks of the spec (drive type, bin settings, capacity, path length).
-    fn recycle_block(&self, path: &Path, batch_bytes: u64) -> Option<Lock>;
+    /// The pre-checks of the spec (drive type, bin settings, capacity, path length). `inner_suffix`
+    /// is `Stat::longest_inner` from the same review's stat, so the folder is walked once.
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock>;
 }
 
 pub trait ClaimCheck: Send + Sync {
@@ -66,6 +68,9 @@ pub struct Stat {
     /// A folder (not a link) with something inside that could not be read. Its size and file count
     /// are then partial, and an unknown folder is not one to remove: the engine locks it.
     pub unreadable: bool,
+    /// The longest path inside a folder, in UTF-16 units relative to it (`sub\file.txt` is 12);
+    /// `None` for a file or an empty folder. Partial when `unreadable`.
+    pub longest_inner: Option<usize>,
 }
 
 pub(crate) const ATTR_DIRECTORY: u32 = 0x10;
@@ -101,11 +106,22 @@ impl FileFacts for RealFacts {
             reparse,
             cloud: is_cloud(attrs),
             unreadable: false,
+            longest_inner: None,
         };
-        if is_dir && !reparse && walk(path, &mut s).is_none() {
-            // Gone while it was being read is gone; anything else is a folder that can't be read in full.
-            std::fs::symlink_metadata(path).ok()?;
-            s.unreadable = true;
+        if is_dir && !reparse {
+            let mut w = Walked::default();
+            let whole = walk_into(path, OnCloud::Flag, &mut w);
+            let f = &w.summary;
+            s.size = f.size;
+            s.files = u32::try_from(f.files).unwrap_or(u32::MAX);
+            s.modified_ms = s.modified_ms.max(f.newest_ms);
+            s.cloud |= f.cloud;
+            s.longest_inner = w.longest;
+            if whole.is_none() {
+                // Gone while it was being read is gone; anything else is a folder that can't be read in full.
+                std::fs::symlink_metadata(path).ok()?;
+                s.unreadable = true;
+            }
         }
         Some(s)
     }
@@ -150,8 +166,8 @@ impl FileFacts for RealFacts {
     }
 
     /// Reads the facts from this PC, then decides with `decide`. Anything it cannot read blocks.
-    fn recycle_block(&self, path: &Path, batch_bytes: u64) -> Option<Lock> {
-        recycle_block_with(path, batch_bytes, volume)
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
+        recycle_block_with(path, inner_suffix, batch_bytes, volume)
     }
 }
 
@@ -170,8 +186,8 @@ impl FileFacts for ScanFacts {
     fn file_id(&self, path: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(path)
     }
-    fn recycle_block(&self, path: &Path, batch_bytes: u64) -> Option<Lock> {
-        recycle_block_with(path, batch_bytes, |root| {
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
+        recycle_block_with(path, inner_suffix, batch_bytes, |root| {
             let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
             *known.entry(root.to_string()).or_insert_with(|| volume(root))
         })
@@ -204,7 +220,7 @@ fn volume(root: &str) -> Volume {
     v
 }
 
-fn recycle_block_with(path: &Path, batch_bytes: u64, volume: impl Fn(&str) -> Volume) -> Option<Lock> {
+fn recycle_block_with(path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, volume: impl Fn(&str) -> Volume) -> Option<Lock> {
     use std::os::windows::ffi::OsStrExt;
     let written_units = path.as_os_str().encode_wide().count();
     let name_units = path.file_name().map_or(0, |n| n.encode_wide().count());
@@ -212,10 +228,6 @@ fn recycle_block_with(path: &Path, batch_bytes: u64, volume: impl Fn(&str) -> Vo
         return Some(Lock::UnsupportedPath);
     };
     let attrs = md.file_attributes();
-    let is_dir = attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE == 0;
-    let Ok(inner_suffix) = longest_inner_suffix(path, is_dir) else {
-        return Some(Lock::UnsupportedPath); // an unreadable entry: an unknown folder is not one to remove
-    };
     // The drive of the real location: a link into another volume is judged by that volume.
     let real = crate::paths::real_location(path);
     let real_units = real.as_deref().map_or(0, |r| r.encode_utf16().count());
@@ -471,8 +483,7 @@ pub(crate) fn volume_guid(volume_name: &str) -> Option<String> {
 
 /// `c:` from a `canon` path becomes `c:\`. Anything not shaped like a drive letter is None.
 fn drive_root(canon_path: &str) -> Option<String> {
-    let b = canon_path.as_bytes();
-    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| format!("{}\\", &canon_path[..2]))
+    drive_letter(canon_path).map(|_| format!("{}\\", &canon_path[..2]))
 }
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -585,60 +596,6 @@ fn read_dword(hive: HKEY, key: &[u16], value: &str) -> Result<Option<u32>, ()> {
     } else {
         Err(())
     }
-}
-
-/// Walks a folder in this thread without following links. A link inside is neither counted nor
-/// entered (but its own change time counts). Any unreadable entry fails the whole walk: an
-/// unknown folder is not one to remove.
-fn walk(root: &Path, s: &mut Stat) -> Option<()> {
-    s.files = 0;
-    s.size = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).ok()? {
-            let entry = entry.ok()?;
-            let md = entry.metadata().ok()?;
-            let attrs = md.file_attributes();
-            s.modified_ms = s.modified_ms.max(modified_ms(&md));
-            s.cloud |= is_cloud(attrs);
-            if attrs & ATTR_REPARSE != 0 {
-                continue;
-            }
-            if attrs & ATTR_DIRECTORY != 0 {
-                stack.push(entry.path());
-            } else {
-                s.files = s.files.saturating_add(1);
-                s.size = s.size.saturating_add(md.len());
-            }
-        }
-    }
-    Some(())
-}
-
-/// The longest path inside a folder, in UTF-16 units relative to it (`sub\file.txt` is 12), or
-/// `None` for a file or an empty folder. Links inside are counted but not entered. Any unreadable
-/// entry is an Err: an unknown folder is not one to remove.
-fn longest_inner_suffix(root: &Path, is_dir: bool) -> Result<Option<usize>, ()> {
-    use std::os::windows::ffi::OsStrExt;
-    if !is_dir {
-        return Ok(None);
-    }
-    let mut longest: Option<usize> = None;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, dir_suffix)) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|_| ())? {
-            let entry = entry.map_err(|_| ())?;
-            let md = entry.metadata().map_err(|_| ())?;
-            let name = entry.file_name().encode_wide().count();
-            let suffix = if dir_suffix == 0 { name } else { dir_suffix + 1 + name };
-            longest = Some(longest.map_or(suffix, |l| l.max(suffix)));
-            let attrs = md.file_attributes();
-            if attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE == 0 {
-                stack.push((entry.path(), suffix));
-            }
-        }
-    }
-    Ok(longest)
 }
 
 fn open(p: &Path) -> Result<File, String> {
@@ -819,11 +776,16 @@ mod tests {
             deep.push(format!("{n:_>19}")); // 14 segments of 19 units: 279 inside
         }
         std::fs::create_dir_all(&deep).unwrap();
-        assert_eq!(RealFacts.recycle_block(&folder, 1), Some(Lock::PathTooLong));
+        assert_eq!(block(&folder), Some(Lock::PathTooLong));
         // The same folder without the nesting is not judged on length.
         let shallow = d.path().join("g");
         std::fs::create_dir(&shallow).unwrap();
-        assert_ne!(RealFacts.recycle_block(&shallow, 1), Some(Lock::PathTooLong));
+        assert_ne!(block(&shallow), Some(Lock::PathTooLong));
+    }
+
+    /// The pre-checks as the engine runs them: the length comes from the one `stat` walk.
+    fn block(p: &Path) -> Option<Lock> {
+        RealFacts.recycle_block(p, RealFacts.stat(p).and_then(|s| s.longest_inner), 1)
     }
 
     #[test]
@@ -928,17 +890,18 @@ mod tests {
     fn the_walk_reports_the_longest_inner_path() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("f");
-        assert_eq!(longest_inner_suffix(&f, false), Ok(None));
+        let longest = |p: &Path| RealFacts.stat(p).map(|s| s.longest_inner);
         std::fs::create_dir_all(f.join("sub").join("deeper")).unwrap();
         std::fs::write(f.join("a.txt"), b"1").unwrap();
         // `sub\deeper` is 10 units and empty so far.
-        assert_eq!(longest_inner_suffix(&f, true), Ok(Some(10)));
+        assert_eq!(longest(&f), Some(Some(10)));
+        assert_eq!(longest(&f.join("a.txt")), Some(None));
         std::fs::write(f.join("sub").join("deeper").join("x.bin"), b"1").unwrap();
-        assert_eq!(longest_inner_suffix(&f, true), Ok(Some(16))); // sub\deeper\x.bin
-        assert_eq!(longest_inner_suffix(&d.path().join("none"), true), Err(()));
+        assert_eq!(longest(&f), Some(Some(16))); // sub\deeper\x.bin
+        assert_eq!(longest(&d.path().join("none")), None);
         let empty = d.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
-        assert_eq!(longest_inner_suffix(&empty, true), Ok(None));
+        assert_eq!(longest(&empty), Some(None));
     }
 
     /// Depends on this PC's registry, bin level and drive format, so it runs on purpose only:
@@ -949,12 +912,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("a.txt");
         std::fs::write(&f, b"x").unwrap();
-        assert_eq!(RealFacts.recycle_block(&f, 1), None);
+        assert_eq!(RealFacts.recycle_block(&f, None, 1), None);
         let scan = ScanFacts::default();
-        assert_eq!(scan.recycle_block(&f, 1), None, "a scan judges it the same way");
-        assert_eq!(scan.recycle_block(&f, 1), None, "and again from what it remembers of the drive");
+        assert_eq!(scan.recycle_block(&f, None, 1), None, "a scan judges it the same way");
+        assert_eq!(scan.recycle_block(&f, None, 1), None, "and again from what it remembers of the drive");
         assert_eq!(
-            RealFacts.recycle_block(&d.path().join("missing"), 1),
+            RealFacts.recycle_block(&d.path().join("missing"), None, 1),
             Some(Lock::UnsupportedPath)
         );
     }

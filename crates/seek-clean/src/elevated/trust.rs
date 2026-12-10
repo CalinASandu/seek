@@ -2,8 +2,8 @@
 //! the elevated copy starts with the user's environment, which the user (or anything running as
 //! them) can change, and the known-folder calls follow `%SystemDrive%` and `%ProgramData%` from
 //! it. So these come from `GetWindowsDirectoryW` and from HKLM (which a standard user cannot
-//! write), are compared with the environment, and if the two disagree nothing is removed. The
-//! environment is then overwritten with them, so nothing later can read a poisoned value.
+//! write), and everything the helper decides with (`Places::from_trusted`, claim expansion) is
+//! built from them directly. The environment is never read for these, so it grants nothing.
 
 use std::sync::OnceLock;
 
@@ -13,11 +13,6 @@ use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
-
-use crate::paths::{canon, is_inside};
-use crate::protect::Places;
-
-pub const NOT_TRUSTED: &str = "Seek's admin step found system folder settings it doesn't trust, so it didn't remove anything.";
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
@@ -141,37 +136,6 @@ pub fn derive(
     })
 }
 
-fn same(a: &str, b: &str) -> bool {
-    let n = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    n(a) == n(b)
-}
-
-/// The variables the environment gives a different value for (case-insensitive, trailing slash
-/// ignored). A variable it does not set is not a disagreement.
-pub fn mismatches(t: &TrustedFolders, env: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
-    t.variables().into_iter().filter(|(name, value)| env(name).is_some_and(|e| !same(&e, value))).map(|(name, _)| name).collect()
-}
-
-/// Do the places Windows named agree with the trusted folders? The users folder is the profiles
-/// folder, ProgramData and the Windows folder are the trusted ones, Program Files is among the
-/// trusted Program Files folders, and the all-users Start Menu is inside ProgramData.
-pub fn check_places(places: &Places, t: &TrustedFolders) -> Result<(), String> {
-    let c = |s: &str| canon(std::path::Path::new(s));
-    let pf: Vec<String> = [Some(&t.program_files), t.program_files_x86.as_ref()].into_iter().flatten().map(|s| c(s)).collect();
-    let ok = places.windows_canon() == c(&t.windows_dir)
-        && places.program_data_canon() == c(&t.program_data)
-        && places.users_root_canon() == c(&t.profiles_dir)
-        && !places.program_files_canon().is_empty()
-        && places.program_files_canon().iter().all(|p| pf.contains(p))
-        && places.program_files_canon().contains(&c(&t.program_files))
-        && places.common_programs_canon().is_none_or(|m| is_inside(&m, &c(&t.program_data)));
-    if ok {
-        Ok(())
-    } else {
-        Err(NOT_TRUSTED.into())
-    }
-}
-
 // ---- the machine ---------------------------------------------------------------------------------
 
 fn wide(s: &str) -> Vec<u16> {
@@ -220,19 +184,11 @@ pub fn global() -> Option<&'static TrustedFolders> {
 }
 
 /// The first thing the elevated process does, before it reads any place, claim or setting:
-/// reads the trusted folders, notes whether the environment disagrees, then overwrites the
-/// environment with them so nothing later reads a poisoned value. An error (unreadable, or the
-/// environment disagreed) means nothing may be removed.
+/// reads the trusted folders and records them as the only ones claims may expand from. The
+/// environment is not consulted, so a poisoned one changes nothing. An error (unreadable) means
+/// nothing may be removed.
 pub fn establish() -> Result<TrustedFolders, String> {
     let t = read_trusted().map_err(|e| format!("Seek's admin step couldn't read the system folders ({e}), so it didn't remove anything."))?;
-    let disagree = mismatches(&t, &|n| std::env::var(n).ok());
-    for (name, value) in t.variables() {
-        std::env::set_var(name, value);
-    }
     let _ = TRUSTED.set(t.clone());
-    if disagree.is_empty() {
-        Ok(t)
-    } else {
-        Err(NOT_TRUSTED.into())
-    }
+    Ok(t)
 }

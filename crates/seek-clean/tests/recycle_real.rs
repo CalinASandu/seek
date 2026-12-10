@@ -427,9 +427,9 @@ fn real_read_only_file_outcome() {
 
 struct CountingRecycler(std::sync::atomic::AtomicUsize);
 impl Recycler for CountingRecycler {
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>> {
-        self.0.fetch_add(paths.len(), std::sync::atomic::Ordering::SeqCst);
-        paths.iter().map(|_| Err("should never be called".to_string())).collect()
+    fn recycle(&self, _: &Path) -> Result<String, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("should never be called".to_string())
     }
 }
 
@@ -455,7 +455,7 @@ fn real_oversized_sparse_file_is_refused_before_the_recycler() {
     let recycler = Arc::new(CountingRecycler(Default::default()));
     let engine = Engine::new(places, recycler.clone(), None, Arc::new(RealFacts), Arc::new(NoClaims));
 
-    let blocked = RealFacts.recycle_block(&file, size);
+    let blocked = RealFacts.recycle_block(&file, None, size);
     let prepared = engine.prepare(vec![Candidate::Duplicates { copies: vec![file.clone()] }], &[]);
     let lock = prepared.items.first().map(|i| i.lock);
     let committed = engine.commit(&prepared.token, &[0], &[]);

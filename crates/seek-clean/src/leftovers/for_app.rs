@@ -16,7 +16,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::{evidence, kind_of, unix_now_ms, walk, IndexFacts, Kind, Summary};
-use crate::claims::{expand_env, link_targets, target_present, whole_words_match, words, InstalledNames};
+use crate::claims::{expand_env, link_targets, lnk_files, target_present, whole_words_match, words, InstalledNames};
 use crate::confidence::{is_publisher_name, name_len, names_are_similar, same_publisher, score, Evidence, MAX_DEPTH};
 use crate::facts::{modified_ms, ClaimCheck};
 use crate::model::{AppRow, FolderSource, Level, LeftoverRow};
@@ -177,25 +177,12 @@ fn add_publisher_still_installed(ev: &mut Vec<Evidence>, app: &AppRow, installed
 /// The `.lnk` files in the Start Menu `Programs` folders, links not followed.
 fn shortcut_files(places: &Places) -> Vec<PathBuf> {
     const MAX_FILES: usize = 20_000;
-    const MAX_DEPTH_DOWN: usize = 8;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for root in places.start_menu_roots() {
-        if !seen.insert(canon(root)) {
-            continue;
-        }
-        let mut stack = vec![(root.clone(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for entry in rd.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                let path = entry.path();
-                if ft.is_dir() && !ft.is_symlink() && depth < MAX_DEPTH_DOWN {
-                    stack.push((path, depth + 1));
-                } else if ft.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) && out.len() < MAX_FILES {
-                    out.push(path);
-                }
-            }
+        if seen.insert(canon(root)) {
+            // An unreadable folder just offers no shortcuts.
+            let _ = lnk_files(root, 0, MAX_FILES, &mut out, &mut 0);
         }
     }
     out
@@ -250,6 +237,7 @@ fn shortcut_rows(
         out.push((
             total,
             LeftoverRow {
+                id: 0,
                 path: file.to_string_lossy().into_owned(),
                 parent: file.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
                 size: md.len(),
@@ -324,6 +312,7 @@ pub(crate) fn for_app_with(
         scored.push((
             total,
             LeftoverRow {
+                id: 0,
                 path: hit.path.to_string_lossy().into_owned(),
                 parent: hit.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
                 size: s.size,

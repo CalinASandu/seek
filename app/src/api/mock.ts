@@ -16,6 +16,7 @@ import type {
 } from "./types";
 import { HUB_ERR_WRONG_CODE } from "../lib/pcs";
 import { createMockSpace } from "./mockSpace";
+import { createMockHistory } from "./mockHistory";
 import { createMockClean, type CleanScenario } from "./mockClean";
 
 export interface MockOptions {
@@ -341,6 +342,7 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
       })),
     now,
   );
+  const history = createMockHistory(now);
   const pcName = (host: string) => (host === MOCK_THIS_PC ? thisPc.name : peers.find((p) => p.hostId === host)?.name ?? "");
 
   function ensureTimer() {
@@ -388,6 +390,8 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
     delay,
     protectedPaths: () => settings.protectedPaths,
     now,
+    dayFile: history.file,
+    dayMoved: history.drop,
   });
 
   return {
@@ -605,6 +609,23 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
     async spaceTypes(deviceId, path) {
       await delay();
       return space.types(deviceId, path);
+    },
+    async historyGet(deviceId, fromMs) {
+      await delay();
+      return history.get(deviceId, fromMs);
+    },
+    async historyPast(deviceId) {
+      await delay();
+      // a few files with dates that can't be right, as real drives have
+      return { months: history.past(deviceId), undatedBytes: deviceId === "dev-c" ? 1.3 * 1024 ** 3 : 0, undatedFiles: deviceId === "dev-c" ? 214 : 0 };
+    },
+    async historyInside(_deviceId, path, fromMs, toMs) {
+      await delay();
+      return history.inside(path, fromMs, toMs);
+    },
+    async historyDay(deviceId, fromMs, toMs) {
+      await delay();
+      return history.day(deviceId, fromMs, toMs);
     },
     onEvent(cb) {
       listeners.add(cb);

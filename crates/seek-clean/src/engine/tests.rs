@@ -30,53 +30,41 @@ impl FakeRecycler {
 }
 
 impl Recycler for FakeRecycler {
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>> {
-        let mut out = Vec::new();
-        for p in paths {
-            let n = {
-                let mut c = self.calls.lock().unwrap();
-                c.push(p.clone());
-                c.len()
-            };
-            let remove = |p: &Path| {
-                if p.is_dir() {
-                    std::fs::remove_dir_all(p).unwrap();
-                } else {
-                    std::fs::remove_file(p).unwrap();
-                }
-            };
-            let gate = self.gate.lock().unwrap().clone();
-            if let (1, Some(flag)) = (n, gate) {
-                let start = Instant::now();
-                while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                std::thread::sleep(Duration::from_millis(300));
+    fn recycle(&self, p: &Path) -> Result<String, String> {
+        let n = {
+            let mut c = self.calls.lock().unwrap();
+            c.push(p.to_path_buf());
+            c.len()
+        };
+        let remove = |p: &Path| {
+            if p.is_dir() {
+                std::fs::remove_dir_all(p).unwrap();
+            } else {
+                std::fs::remove_file(p).unwrap();
             }
-            if *self.partial_at.lock().unwrap() == Some(n) {
-                let first = std::fs::read_dir(p)
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
-                std::fs::remove_file(first).unwrap();
-                out.push(Err(crate::recycle::failure_text(p, 0x8027_0027_u32 as i32)));
-                break;
+        };
+        let gate = self.gate.lock().unwrap().clone();
+        if let (1, Some(flag)) = (n, gate) {
+            let start = Instant::now();
+            while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if *self.destroy_at.lock().unwrap() == Some(n) {
-                remove(p);
-                out.push(Err("lost".to_string()));
-                break;
-            }
-            if self.refuse.lock().unwrap().contains(p) {
-                out.push(Err(crate::recycle::failure_text(p, 0x8027_0027_u32 as i32)));
-                continue;
-            }
-            remove(p);
-            out.push(Ok(format!(r"C:\$Recycle.Bin\S\$R{n}")));
+            std::thread::sleep(Duration::from_millis(300));
         }
-        out
+        if *self.partial_at.lock().unwrap() == Some(n) {
+            let first = std::fs::read_dir(p).unwrap().next().unwrap().unwrap().path();
+            std::fs::remove_file(first).unwrap();
+            return Err(crate::recycle::failure_text(p, 0x8027_0027_u32 as i32));
+        }
+        if *self.destroy_at.lock().unwrap() == Some(n) {
+            remove(p);
+            return Err("lost".to_string());
+        }
+        if self.refuse.lock().unwrap().contains(p) {
+            return Err(crate::recycle::failure_text(p, 0x8027_0027_u32 as i32));
+        }
+        remove(p);
+        Ok(format!(r"C:\$Recycle.Bin\S\$R{n}"))
     }
 }
 
@@ -102,12 +90,12 @@ enum ElevMode {
 
 #[derive(Default)]
 struct FakeElevator {
-    calls: Mutex<Vec<Vec<JobItem>>>,
+    calls: Mutex<Vec<Vec<ReviewItem>>>,
     mode: Mutex<ElevMode>,
     stop: Mutex<Option<String>>,
 }
 impl Elevator for FakeElevator {
-    fn run(&self, items: &[JobItem]) -> Result<crate::facts::AdminAnswer, String> {
+    fn run(&self, items: &[ReviewItem]) -> Result<crate::facts::AdminAnswer, String> {
         self.calls.lock().unwrap().push(items.to_vec());
         let mode = *self.mode.lock().unwrap();
         if mode == ElevMode::Fail {
@@ -166,7 +154,7 @@ impl FileFacts for Wrap {
     fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(p)
     }
-    fn recycle_block(&self, p: &Path, batch_bytes: u64) -> Option<Lock> {
+    fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
         self.batches.lock().unwrap().push(batch_bytes);
         self.block
             .lock()
@@ -1199,7 +1187,7 @@ fn judging_refuses_an_odd_spelling_on_its_own() {
     let env = Env::new(false);
     for (path, _) in odd_spellings(&env) {
         let stat = env.wrap.stat(&path).expect("exists");
-        let (lock, _, _) = env.engine.judge(&path, &canon(&path), Why::Leftover, &stat, &Ctx::new(&[]));
+        let (lock, _, _) = env.engine.judge(&path, Why::Leftover, &stat, &Ctx::new(&[]));
         assert_eq!(lock, Some(Lock::UnsupportedPath), "{}", path.display());
     }
 }

@@ -68,6 +68,7 @@
 .cl-section-btn { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 10px; border-radius: var(--r-md); color: var(--muted); font-size: var(--fs-xs); font-weight: 600; transition: background var(--t); }
 .cl-section-btn:hover { background: var(--hover); }
 .cl-section-count { font-weight: 500; color: var(--faint); }
+.cl-section-note { margin: 2px 10px 6px 32px; font-size: var(--fs-xs); color: var(--muted); }
 
 /* a group that arrived in view rises once; nothing moves the rows being read */
 .cl-row.is-new { animation: rise 420ms var(--spring) both; } /* cleared on animationend and by a timer */
@@ -163,6 +164,7 @@
 .app-row.is-selected .app-line { background: var(--select-quiet); border-radius: var(--r-md); }
 .app-row.is-selected .app-pick:hover, .app-row.is-selected .app-pick:active { background: none; }
 .app-tile { flex: none; width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-size: 15px; font-weight: 650; }
+.app-icon { width: 28px; height: 28px; object-fit: contain; }
 .app-note { color: var(--faint); }
 .app-slot { flex: none; width: 104px; display: flex; justify-content: flex-end; }
 .app-date { color: var(--muted); font-size: var(--fs-xs); }

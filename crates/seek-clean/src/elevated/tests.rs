@@ -1,10 +1,12 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use super::account::{check_account, current_user_sid, read_facts, AccountFacts};
 use super::*;
 use crate::engine::Engine;
-use crate::reasons::ADMIN_SILENT;
+use crate::model::Candidate;
+use crate::reasons::{ADMIN_SILENT, CHANGED};
 use crate::paths::make_junction;
 
 const SID: &str = "S-1-5-21-1-2-3-1001";
@@ -17,18 +19,14 @@ struct FakeRecycler {
 }
 
 impl Recycler for FakeRecycler {
-    fn recycle(&self, paths: &[PathBuf]) -> Vec<Result<String, String>> {
-        let mut out = Vec::new();
-        for p in paths {
-            self.calls.lock().unwrap().push(p.clone());
-            if p.is_dir() {
-                std::fs::remove_dir_all(p).unwrap();
-            } else {
-                std::fs::remove_file(p).unwrap();
-            }
-            out.push(if self.destroy.lock().unwrap().contains(p) { Err("gone for good".into()) } else { Ok("bin".into()) });
+    fn recycle(&self, p: &Path) -> Result<String, String> {
+        self.calls.lock().unwrap().push(p.to_path_buf());
+        if p.is_dir() {
+            std::fs::remove_dir_all(p).unwrap();
+        } else {
+            std::fs::remove_file(p).unwrap();
         }
-        out
+        if self.destroy.lock().unwrap().contains(p) { Err("gone for good".into()) } else { Ok("bin".into()) }
     }
 }
 
@@ -79,10 +77,10 @@ impl Env {
         p
     }
 
-    /// A job item as the window would have sent it: what the disk says now.
-    fn item(&self, id: u32, p: &Path, why: Why) -> JobItem {
+    /// A job item as the window would have sent it: the record of what the disk says now.
+    fn item(&self, id: u32, p: &Path, why: Why) -> ReviewItem {
         let st = RealFacts.stat(p).unwrap();
-        JobItem { id, path: p.to_string_lossy().into_owned(), size: st.size, modified_ms: st.modified_ms, why }
+        ReviewItem { size: st.size, modified_ms: st.modified_ms, is_dir: st.is_dir, files: st.files, file_id: RealFacts.file_id(p), ..bare(id, p.to_string_lossy().into_owned(), why) }
     }
 
     fn live_device(&self) -> DeviceId {
@@ -91,8 +89,8 @@ impl Env {
         id
     }
 
-    fn check(&self, item: &JobItem) -> Result<(), String> {
-        check_item(item, &self.places, self.claims.as_ref(), &self.live.lock().unwrap())
+    fn check(&self, item: &ReviewItem) -> Result<(), String> {
+        check_item(item, &self.places, &self.live.lock().unwrap())
     }
 
     fn ctx(&self) -> ElevatedContext {
@@ -113,7 +111,12 @@ fn run(j: &ElevatedJob, c: &ElevatedContext) -> Vec<ItemOutcome> {
     process_job(j, c).items
 }
 
-fn job(items: Vec<JobItem>) -> ElevatedJob {
+/// A record that says nothing about the disk (sizes and times zero, no file identity).
+fn bare(id: u32, path: String, why: Why) -> ReviewItem {
+    ReviewItem { id, path, file_id: None, size: 0, modified_ms: 0, is_dir: false, files: 1, why, lock: None, needs_admin: false, group: None, level: None, reasons: vec![] }
+}
+
+fn job(items: Vec<ReviewItem>) -> ElevatedJob {
     ElevatedJob { user_sid: SID.into(), window_pid: 1, items }
 }
 
@@ -144,6 +147,9 @@ fn a_path_outside_program_files_and_seek_data_is_refused() {
     // A duplicate is never an admin job, even inside Program Files.
     let inside = env.folder("pf/App");
     assert!(env.check(&env.item(0, &inside, Why::Duplicate)).is_err());
+    // Nor is a file the user ticked: it never goes to the admin step.
+    let ticked = env.file("pf/App/a.txt", b"x");
+    assert!(env.check(&env.item(0, &ticked, Why::Picked)).is_err());
     assert_eq!(env.check(&env.item(0, &inside, Why::Leftover)), Ok(()));
 }
 
@@ -191,8 +197,10 @@ fn a_claimed_folder_is_refused() {
     let env = Env::new();
     let p = env.folder("pf/Claimed");
     env.claims.0.lock().unwrap().insert(p.clone());
-    let e = env.check(&env.item(0, &p, Why::Leftover)).unwrap_err();
-    assert!(e.contains("using this folder"), "{e}");
+    // Ownership is the shared executor's rule: the run refuses it and recycles nothing.
+    let out = run(&job(vec![env.item(0, &p, Why::Leftover)]), &env.ctx());
+    assert!(reason(&out[0]).contains("using this folder"), "{}", reason(&out[0]));
+    assert!(p.exists() && env.rec.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -326,30 +334,16 @@ fn unreadable_settings_refuse_everything() {
     assert!(app.exists() && env.rec.calls.lock().unwrap().is_empty());
 }
 
-/// Says "not claimed" to the first two questions (what `check_item` asks about one folder) and
-/// "claimed" to every question after: a program that starts while the engine is looking.
-#[derive(Default)]
-struct LateClaims(Mutex<u32>);
-
-impl ClaimCheck for LateClaims {
-    fn is_claimed(&self, _folder: &Path) -> Option<String> {
-        let mut n = self.0.lock().unwrap();
-        *n += 1;
-        (*n > 2).then(|| "LateApp".to_string())
-    }
-}
-
 #[test]
 fn the_engines_own_rules_apply_here_too() {
     let env = Env::new();
     // Two levels deep: the engine's scan-root rule for leftovers.
     let deep = env.folder("pf/App/Inner");
-    let mut ctx = env.ctx();
-    ctx.claims = Arc::new(LateClaims::default());
     let late = env.folder("pf/Late");
     // check_item accepts this folder; only the engine's own Claimed rule refuses it.
-    assert_eq!(check_item(&env.item(0, &late, Why::Leftover), &env.places, &LateClaims::default(), &HashSet::new()), Ok(()));
-    let out = run(&job(vec![env.item(0, &late, Why::Leftover)]), &ctx);
+    assert_eq!(env.check(&env.item(0, &late, Why::Leftover)), Ok(()));
+    env.claims.0.lock().unwrap().insert(late.clone());
+    let out = run(&job(vec![env.item(0, &late, Why::Leftover)]), &env.ctx());
     assert!(reason(&out[0]).contains("using this folder"), "{}", reason(&out[0]));
     assert!(late.exists() && env.rec.calls.lock().unwrap().is_empty());
     let out = run(&job(vec![env.item(0, &deep, Why::Leftover)]), &env.ctx());
@@ -488,42 +482,47 @@ fn an_all_users_start_menu_shortcut_an_uninstall_left_is_accepted_and_nothing_el
 
 // ---- M3 and M5 ------------------------------------------------------------------------------------------------
 
-/// The real facts, except every stat after the first of a path says the size grew by one: what
-/// changes while the engine is reading.
-#[derive(Default)]
-struct ChangingFacts(Mutex<HashMap<PathBuf, u32>>);
-
-impl FileFacts for ChangingFacts {
-    fn stat(&self, p: &Path) -> Option<crate::facts::Stat> {
-        let mut s = RealFacts.stat(p)?;
-        let mut seen = self.0.lock().unwrap();
-        let n = seen.entry(p.to_path_buf()).or_insert(0);
-        *n += 1;
-        if *n > 1 {
-            s.size += 1;
-        }
-        Some(s)
-    }
-    fn same_bytes(&self, a: &Path, b: &Path) -> Result<bool, String> {
-        RealFacts.same_bytes(a, b)
-    }
-    fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
-        RealFacts.file_id(p)
-    }
-    fn recycle_block(&self, p: &Path, batch: u64) -> Option<crate::model::Lock> {
-        RealFacts.recycle_block(p, batch)
-    }
+#[test]
+fn the_current_file_differs_from_the_approved_record() {
+    let env = Env::new();
+    let app = env.folder("pf/App");
+    let stale = env.file(&format!("pd/Seek/indexes/{}.seekidx", DeviceId::new_v4()), b"index");
+    // The record says a different size, a different time, a different file count.
+    let mut size = env.item(0, &app, Why::Leftover);
+    size.size += 1;
+    let mut time = env.item(1, &stale, Why::StaleData);
+    time.modified_ms += 1;
+    let mut files = env.item(2, &env.folder("pf/Other"), Why::Leftover);
+    files.files += 1;
+    let out = run(&job(vec![size, time, files]), &env.ctx());
+    assert!(out.iter().all(|o| reason(o) == CHANGED), "{out:?}");
+    assert!(app.exists() && stale.exists() && env.rec.calls.lock().unwrap().is_empty());
 }
 
 #[test]
-fn an_item_the_engine_reads_differently_from_the_job_is_left_as_changed() {
+fn the_same_size_and_time_but_a_different_file_is_refused() {
     let env = Env::new();
-    let app = env.folder("pf/App");
-    let mut ctx = env.ctx();
-    ctx.facts = Arc::new(ChangingFacts::default());
-    let out = run(&job(vec![env.item(0, &app, Why::Leftover)]), &ctx);
+    let id = DeviceId::new_v4();
+    let stale = env.file(&format!("pd/Seek/indexes/{id}.seekidx"), b"index");
+    let approved = env.item(0, &stale, Why::StaleData);
+    // While the prompt was open the file was swapped for another with the same size and time.
+    let lookalike = env.file("pd/Seek/indexes/lookalike.tmp", b"INDEX");
+    let when = std::fs::metadata(&stale).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&lookalike).unwrap().set_modified(when).unwrap();
+    std::fs::remove_file(&stale).unwrap();
+    std::fs::rename(&lookalike, &stale).unwrap();
+    let now = RealFacts.stat(&stale).unwrap();
+    assert_eq!((now.size, now.modified_ms), (approved.size, approved.modified_ms));
+    assert_ne!(RealFacts.file_id(&stale), approved.file_id, "needs a different file");
+    let out = run(&job(vec![approved.clone()]), &env.ctx());
     assert_eq!(reason(&out[0]), CHANGED);
-    assert!(app.exists() && env.rec.calls.lock().unwrap().is_empty());
+    assert!(stale.exists() && env.rec.calls.lock().unwrap().is_empty());
+    // A record that carries no file identity never matches anything.
+    let out = run(&job(vec![ReviewItem { file_id: None, ..env.item(0, &stale, Why::StaleData) }]), &env.ctx());
+    assert_eq!(reason(&out[0]), CHANGED);
+    // The same file as approved is recycled.
+    let out = run(&job(vec![env.item(0, &stale, Why::StaleData)]), &env.ctx());
+    assert!(is_moved(&out[0]), "{out:?}");
 }
 
 #[test]
@@ -730,13 +729,11 @@ fn a_malformed_job_over_a_real_pipe_refuses_everything() {
         assert_eq!(code, EXIT_REFUSED);
         assert!(result.items.is_empty() && result.note.unwrap().contains("malformed"));
     }
-    // Too many items.
-    let items: Vec<JobItem> = (0..=MAX_JOB_ITEMS as u32).map(|id| JobItem { id, path: "x".into(), size: 0, modified_ms: 0, why: Why::Leftover }).collect();
-    let big = serde_json::to_vec(&job(items)).unwrap();
-    assert!((big.len() as u64) < MAX_JOB_BYTES);
-    let (code, result) = serve_raw(&env, big);
+    // Too many items (a full record is big enough that the byte cap now bites first).
+    let items: Vec<ReviewItem> = (0..=MAX_JOB_ITEMS as u32).map(|id| bare(id, "x".into(), Why::Leftover)).collect();
+    let (code, result) = serve_raw(&env, serde_json::to_vec(&job(items)).unwrap());
     assert_eq!(code, EXIT_REFUSED);
-    assert!(result.note.unwrap().contains("too many"));
+    assert!(result.note.unwrap().contains("too "));
     // Too many bytes.
     let (code, result) = serve_raw(&env, vec![b' '; (MAX_JOB_BYTES + 1) as usize]);
     assert_eq!(code, EXIT_REFUSED);
@@ -762,8 +759,8 @@ fn a_context_that_cannot_be_built_refuses_every_item_with_its_reason() {
 
 // ---- the window's side ----------------------------------------------------------------------------------
 
-fn sent(n: u32) -> Vec<JobItem> {
-    (0..n).map(|id| JobItem { id, path: format!(r"C:\Program Files\App{id}"), size: 10 + id as u64, modified_ms: 5, why: Why::Leftover }).collect()
+fn sent(n: u32) -> Vec<ReviewItem> {
+    (0..n).map(|id| ReviewItem { size: 10 + id as u64, modified_ms: 5, ..bare(id, format!(r"C:\Program Files\App{id}"), Why::Leftover) }).collect()
 }
 
 fn answer(id: u32, outcome: Outcome) -> ItemOutcome {
@@ -1009,7 +1006,7 @@ fn a_user_programs_folder_moved_into_program_data_does_not_widen_what_is_accepte
     let places = env.places.clone().with_start_menus_for_tests(&moved_user_menu.to_string_lossy(), &env.p(r"pd\Microsoft\Windows\Start Menu\Programs").to_string_lossy());
     let theirs = env.file(r"pd\MovedUserPrograms\Mine.lnk", b"lnk");
     let common = env.file(r"pd\Microsoft\Windows\Start Menu\Programs\Shared.lnk", b"lnk");
-    let check = |p: &Path| check_item(&env.item(0, p, Why::Uninstall), &places, env.claims.as_ref(), &HashSet::new());
+    let check = |p: &Path| check_item(&env.item(0, p, Why::Uninstall), &places, &HashSet::new());
     assert!(check(&theirs).is_err(), "the user's own Programs folder is not the all-users one, wherever it is");
     assert_eq!(check(&common), Ok(()));
     assert!(!places.in_all_users_start_menu(&crate::paths::canon(&theirs)));
@@ -1148,37 +1145,31 @@ fn registry_expand_sz_values_for_the_program_folders_are_expanded_not_refused() 
 }
 
 #[test]
-fn an_environment_that_disagrees_is_detected_and_one_that_agrees_is_not() {
-    let t = trusted_sample();
-    let env = |pairs: Vec<(&'static str, &'static str)>| {
-        let m: HashMap<&str, &str> = pairs.into_iter().collect();
-        move |n: &str| m.get(n).map(|v| v.to_string())
-    };
-    // Same values, spelled differently (case, slash, trailing slash), and variables that aren't set.
-    assert!(trust::mismatches(&t, &env(vec![("SystemDrive", "c:"), ("ProgramData", r"c:\programdata\"), ("ProgramFiles", "C:/Program Files")])).is_empty());
-    assert!(trust::mismatches(&t, &env(vec![])).is_empty());
-    for (name, bad) in [("SystemDrive", "Z:"), ("ProgramData", r"Z:\Evil"), ("ALLUSERSPROFILE", r"C:\Elsewhere"), ("SystemRoot", r"C:\Other"), ("ProgramFiles", r"C:\Evil"), ("PUBLIC", r"C:\Users\Other"), ("CommonProgramFiles(x86)", r"C:\x")] {
-        assert_eq!(trust::mismatches(&t, &env(vec![(name, bad)])), vec![name], "{name}");
+fn places_built_from_the_trusted_folders_have_the_right_folders() {
+    let p = Places::from_trusted(&trusted_sample()).unwrap();
+    let c = |s: &str| crate::paths::canon(std::path::Path::new(s));
+    // Windows, both Program Files and ProgramData, and the folders in them.
+    assert!(p.in_windows(&c(r"C:\WINDOWS\System32\x.dll")) && !p.in_windows(&c(r"C:\Other\x.dll")));
+    assert!(p.is_program_files_root(&c(r"C:\Program Files")) && p.is_program_files_root(&c(r"C:\Program Files (x86)")));
+    assert!(p.in_program_files(&c(r"C:\Program Files (x86)\Vendor\a.exe")) && !p.in_program_files(&c(r"C:\Evil\a.exe")));
+    assert!(p.in_common_files(&c(r"C:\Program Files\Common Files\x")));
+    assert!(p.in_program_data(&c(r"C:\ProgramData\Vendor")) && !p.in_program_data(&c(r"D:\ProgramData\Vendor")));
+    assert_eq!(p.seek_data_dir().map(|d| c(&d.to_string_lossy())), Some(c(r"C:\ProgramData\Seek")));
+    // The all-users Start Menu is the fixed folder in ProgramData, and is a guarded root.
+    let menu = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs";
+    assert!(p.in_all_users_start_menu(&c(&format!(r"{menu}\Vendor\Old.lnk"))));
+    assert!(!p.in_all_users_start_menu(&c(r"C:\Elsewhere\Programs\Old.lnk")));
+    let roots = p.guarded_roots();
+    for want in [r"C:\Program Files", r"C:\Program Files (x86)", menu] {
+        assert!(roots.contains(&c(want)), "{want}: {roots:?}");
     }
-}
-
-#[test]
-fn places_that_disagree_with_the_trusted_folders_are_refused() {
-    let t = trusted_sample();
-    let places = |win: &str, pf: &[&str], users: &str, pd: &str| Places::for_tests(win, pf, users, r"C:\Users\me", pd, &[]);
-    let good = places(r"C:\WINDOWS", &[r"C:\Program Files", r"C:\Program Files (x86)"], r"C:\Users", r"C:\ProgramData");
-    assert_eq!(trust::check_places(&good, &t), Ok(()));
-    for bad in [
-        places(r"C:\Other", &[r"C:\Program Files"], r"C:\Users", r"C:\ProgramData"),
-        places(r"C:\WINDOWS", &[r"C:\Program Files"], r"C:\Users", r"Z:\ProgramData"),
-        places(r"C:\WINDOWS", &[r"C:\Program Files"], r"Z:\Users", r"C:\ProgramData"),
-        places(r"C:\WINDOWS", &[r"C:\Evil"], r"C:\Users", r"C:\ProgramData"),
-        places(r"C:\WINDOWS", &[r"C:\Program Files", r"C:\Evil"], r"C:\Users", r"C:\ProgramData"),
-        places(r"C:\WINDOWS", &[], r"C:\Users", r"C:\ProgramData"),
-        good.clone().with_start_menus_for_tests(r"C:\Users\me\Programs", r"C:\Elsewhere\Programs"),
-    ] {
-        assert_eq!(trust::check_places(&bad, &t), Err(trust::NOT_TRUSTED.to_string()));
-    }
+    // The users folder is the profiles folder: it is a place, so never a leftover.
+    assert!(p.is_or_contains_place(&c(r"C:\Users")));
+    // No x86 folder, no x86 root.
+    let mut one = trusted_sample();
+    one.program_files_x86 = None;
+    let p = Places::from_trusted(&one).unwrap();
+    assert!(!p.in_program_files(&c(r"C:\Program Files (x86)\Vendor")) && p.in_program_files(&c(r"C:\Program Files\Vendor")));
 }
 
 #[test]
@@ -1187,45 +1178,49 @@ fn the_all_users_start_menu_must_be_inside_program_data() {
     let outside = env.p("elsewhere/Programs");
     let places = env.places.clone().with_start_menus_for_tests(&env.p("users/me/Programs").to_string_lossy(), &outside.to_string_lossy());
     let lnk = env.file(r"elsewhere\Programs\Old.lnk", b"lnk");
-    assert!(check_item(&env.item(0, &lnk, Why::Uninstall), &places, env.claims.as_ref(), &HashSet::new()).is_err());
+    assert!(check_item(&env.item(0, &lnk, Why::Uninstall), &places, &HashSet::new()).is_err());
     assert!(!places.in_all_users_start_menu(&crate::paths::canon(&lnk)));
 }
 
-#[test]
-fn this_machines_own_environment_agrees_with_what_hklm_says() {
-    // No false alarm on a normal system, or the admin step could never run.
-    let t = trust::read_trusted().expect("the trusted folders can be read here");
-    assert!(t.windows_dir.len() > 3 && t.program_data.starts_with(&t.system_drive), "{t:?}");
-    let off = trust::mismatches(&t, &|n| std::env::var(n).ok());
-    assert!(off.is_empty(), "{off:?} differ from the environment: {t:?}");
+/// What the helper decides with, as one string: the trusted places and a claim expanded from the
+/// trusted variables. Stable across runs of the same machine, whatever the environment says.
+fn helper_scope() -> String {
+    let t = trust::establish().expect("the trusted folders can be read here");
+    let p = Places::from_trusted(&t).expect("places");
+    let env = |n: &str| crate::claims::trusted_env(n, &|_| None, &crate::protect::trusted_folder_env);
+    let claim: Vec<Vec<String>> = ["ProgramData", "ProgramFiles", "SystemDrive", "CommonProgramFiles", "windir"]
+        .iter()
+        .map(|n| crate::claims::location_paths(&format!(r"%{n}%\V"), &env))
+        .collect();
+    format!("{t:?}|{:?}|{:?}|{:?}|{claim:?}|{:?}", p.guarded_roots(), p.seek_data_dir(), p.scan_roots(), crate::protect::users_folder())
 }
 
 /// Run by the next test in a child process with a poisoned environment; does nothing otherwise.
 #[test]
 fn trust_child_probe() {
-    if std::env::var("SEEK_TRUST_PROBE").as_deref() != Ok("1") {
-        return;
-    }
-    let t = trust::read_trusted().expect("readable");
-    assert_ne!(t.system_drive, "Z:", "SystemDrive came from the environment");
-    assert!(!t.program_data.starts_with("Z:"), "ProgramData came from the environment: {t:?}");
-    assert!(!t.profiles_dir.starts_with("Z:"), "{t:?}");
-    let off = trust::mismatches(&t, &|n| std::env::var(n).ok());
-    assert!(off.contains(&"SystemDrive") && off.contains(&"ProgramData"), "{off:?}");
-    // The whole first step refuses, and leaves the environment overwritten with the trusted values.
-    assert_eq!(trust::establish().unwrap_err(), trust::NOT_TRUSTED);
-    assert_eq!(std::env::var("SystemDrive").unwrap(), t.system_drive);
-    assert_eq!(std::env::var("ProgramData").unwrap(), t.program_data);
+    let Ok(expected) = std::env::var("SEEK_TRUST_EXPECT") else { return };
+    assert_eq!(std::env::var("SystemDrive").unwrap(), "Z:", "the probe's environment is poisoned");
+    let scope = helper_scope();
+    assert!(!scope.contains("Z:") && !scope.contains("Evil"), "the environment leaked into the helper's scope: {scope}");
+    assert_eq!(scope, expected, "the scope changed under a poisoned environment");
+    // The trusted root is not an environment value, so the environment is left alone.
+    assert_eq!(std::env::var("ProgramData").unwrap(), r"Z:\Evil");
     println!("PROBE-OK");
 }
 
 #[test]
 fn a_child_process_with_a_poisoned_system_drive_and_program_data_is_not_believed() {
+    // Normal runs build the helper's scope from the trusted roots without a poisoned environment;
+    // the child must come out with the same scope.
+    let clean = helper_scope();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["elevated::tests::trust_child_probe", "--exact", "--nocapture", "--test-threads=1"])
-        .env("SEEK_TRUST_PROBE", "1")
+        .env("SEEK_TRUST_EXPECT", &clean)
         .env("SystemDrive", "Z:")
         .env("ProgramData", r"Z:\Evil")
+        .env("ProgramFiles", r"Z:\Evil\PF")
+        .env("windir", r"Z:\Evil\Win")
+        .env("SystemRoot", r"Z:\Evil\Win")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);

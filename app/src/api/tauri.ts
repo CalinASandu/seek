@@ -38,6 +38,11 @@ export function createTauriApi(): SeekApi {
     spaceTree: (deviceId, path, depth) => invoke("space_tree", { deviceId, path, depth }),
     spaceLargest: (deviceId, path, limit) => invoke("space_largest", { deviceId, path, limit }),
     spaceTypes: (deviceId, path) => invoke("space_types", { deviceId, path }),
+    historyGet: (deviceId, fromMs) => invoke("history_get", { deviceId, fromMs }),
+    historyPast: (deviceId) => invoke("history_past", { deviceId }),
+    historyInside: (deviceId, path, fromMs, toMs) =>
+      invoke("history_inside", { deviceId, path, fromMs: Math.round(fromMs), toMs: toMs === undefined ? null : Math.round(toMs) }),
+    historyDay: (deviceId, fromMs, toMs) => invoke("day_files", { deviceId, fromMs: Math.round(fromMs), toMs: Math.round(toMs) }),
     // Decimator. Rust has clean_scan_start / _cancel / _state, clean_leftovers, clean_apps, clean_prepare,
     // clean_commit, clean_history, clean_put_back, uninstall_start / _state / _leftovers and open_recycle_bin.
     // Nothing here runs at load. Each argument is the camelCase of the Rust parameter (app_id is appId).

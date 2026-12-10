@@ -99,6 +99,8 @@ pub struct State {
     pub connected: Mutex<HashSet<HostId>>,
     /// Network side of sync (listener, dialer, pairing); unset when sync is disabled.
     pub peers_rt: std::sync::OnceLock<Arc<crate::peers::PeersRuntime>>,
+    /// Storage history of own drives (files under `history/`).
+    pub history: crate::history::HistoryStore,
 }
 
 pub struct HiddenMask {
@@ -226,6 +228,7 @@ impl State {
         }
         let (events, _) = broadcast::channel(256);
         let cfg_dir = cfg.data_dir.clone();
+        let history = crate::history::HistoryStore::new(&cfg.data_dir);
         let state = Arc::new(State {
             cfg,
             source,
@@ -255,6 +258,7 @@ impl State {
             remote_cursors: Mutex::new(remote_cursors),
             connected: Mutex::new(HashSet::new()),
             peers_rt: std::sync::OnceLock::new(),
+            history,
         });
         state.save_registry();
         Ok(state)

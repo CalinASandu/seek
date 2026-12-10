@@ -81,9 +81,6 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
   const [result, setResult] = useState<CommitResult | null>(null);
   const [putBack, setPutBack] = useState<{ busy: boolean; done: number; failed: string[]; notes: string[] } | null>(null);
   const [binProblem, setBinProblem] = useState<string | null>(null);
-  // When Recently removed could not record everything: how many of this batch's moved items it does hold
-  // (null while that is being looked up). Put back is offered when any are there.
-  const [recorded, setRecorded] = useState<number | null>(null);
   const [restored, setRestored] = useState<ReadonlySet<string>>(new Set());
   const root = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -208,21 +205,9 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     onClose(movedPaths.filter((p) => !restored.has(p)), result !== null);
   };
 
-  useEffect(() => {
-    if (phase !== "done" || !result?.historyError) return;
-    let live = true;
-    const bins = new Set(result.items.flatMap((i) => (i.outcome.kind === "moved" ? [i.outcome.binPath] : [])));
-    api.cleanHistory().then(
-      (h) => live && setRecorded(h.filter((e) => e.putBackMs === null && !e.needsAdmin && e.binPath !== null && bins.has(e.binPath)).length),
-      () => live && setRecorded(0),
-    );
-    return () => {
-      live = false;
-    };
-  }, [api, phase, result]);
-  // Nothing to put back from here only when it is known that none of the moved items are in the history.
-  const lookingUp = !!result?.historyError && recorded === null;
-  const canPutBack = !result?.historyError || (recorded ?? 0) > 0;
+  // When Recently removed could not record everything, Put back is offered only if the commit says some of
+  // the moved items did reach it (and the admin step's can't be put back from here).
+  const canPutBack = !result?.historyError || result.recorded.some((r) => !r.needsAdmin);
 
   // Where the result or an error shows, focus goes to its Done or Close button (Esc still works); Put back never gets it.
   useEffect(() => {
@@ -238,13 +223,12 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     if (!result) return;
     setPutBack({ busy: true, done: 0, failed: [], notes: [] });
     try {
-      const bins = new Map(result.items.flatMap((i) => (i.outcome.kind === "moved" ? [[i.outcome.binPath, i.path] as const] : [])));
-      const entries = (await api.cleanHistory()).filter((h) => h.putBackMs === null && h.binPath !== null && bins.has(h.binPath));
-      const results = await api.cleanPutBack(entries.map((e) => e.id));
+      // the commit named its own history entries: nothing to look up
+      const results = await api.cleanPutBack(result.recorded.map((r) => r.id));
       const okPaths = new Set<string>();
       results.forEach((r) => {
-        const e = entries.find((x) => x.id === r.id);
-        if (r.restored && e) okPaths.add(e.originalPath);
+        const e = result.recorded.find((x) => x.id === r.id);
+        if (r.restored && e) okPaths.add(e.path);
       });
       setRestored(okPaths);
       setPutBack({
@@ -304,7 +288,6 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     phase === "done" ? (
       <>
         {movedPaths.length > 0 &&
-          !lookingUp &&
           (!canPutBack ? (
             // Nothing was recorded to put back from here: the Recycle Bin is the way.
             <button className="btn" onClick={() => void api.openRecycleBin().catch(() => setBinProblem("Couldn't open the Recycle Bin."))}>

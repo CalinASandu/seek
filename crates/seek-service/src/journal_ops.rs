@@ -64,6 +64,9 @@ impl State {
         let map = self.indexes.read().unwrap();
         let ix = map.get(&id)?;
         let mut ix = ix.write().unwrap();
+        if own {
+            self.note_deletes(id, &ix, changes);
+        }
         ix.apply(changes);
         if checkpoint.is_some() {
             ix.checkpoint = checkpoint;

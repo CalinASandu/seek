@@ -18,7 +18,7 @@ export function RemovedSheet({ onClose, notify }: { onClose: () => void; notify:
   useEffect(() => {
     let live = true;
     api.cleanHistory().then(
-      (h) => live && setEntries([...h].sort((a, b) => b.timeMs - a.timeMs)),
+      (h) => live && setEntries(h),
       (e: unknown) => live && setProblem(errText(e)),
     );
     return () => {

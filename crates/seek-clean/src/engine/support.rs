@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::facts::Elevator;
-use crate::model::{ItemOutcome, JobItem, Outcome};
+use crate::model::{ItemOutcome, Outcome, ReviewItem};
 use crate::paths::{canon, is_inside, real_location};
 use crate::reasons::{ADMIN_SILENT, STOPPED};
 
@@ -11,7 +11,7 @@ use crate::reasons::{ADMIN_SILENT, STOPPED};
 /// gets an outcome; an item the elevator doesn't answer for might have been removed, and says so.
 pub(super) fn run_admin(
     e: &dyn Elevator,
-    jobs: &[JobItem],
+    jobs: &[ReviewItem],
     out: &mut Vec<ItemOutcome>,
     moved_bytes: &mut u64,
     stopped: &mut Option<String>,
@@ -59,12 +59,6 @@ pub(super) fn spellings(path: &Path) -> Vec<String> {
 
 pub(super) fn inside_any(a: &[String], b: &[String]) -> bool {
     a.iter().any(|x| b.iter().any(|y| is_inside(x, y)))
-}
-
-/// Anything in `$Recycle.Bin` or `System Volume Information` is not a copy anyone keeps.
-pub(super) fn in_system_store(c: &str) -> bool {
-    c.split('\\')
-        .any(|s| s == "$recycle.bin" || s == "system volume information")
 }
 
 /// 128 random bits from the OS-seeded generator, as hex.

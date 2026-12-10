@@ -1,6 +1,6 @@
 # Seek — Status & Next Steps
 
-_Last updated: 2026-11-20 (Decimator tried by the user in the real window: works well; slimming it next). Read this first when starting a new session in this repo._
+_Last updated: 2026-12-10 (v0.2.0 released: Day by day, history and Decimator fixes). Read this first when starting a new session in this repo._
 
 ## Where we are
 
@@ -127,7 +127,7 @@ devices, a results page, save/load, a live-change batch, real scans (`--scan D:\
 peak memory is its own) and service round trips (`--remote`). `--json` saves, `--compare` prints deltas.
 `perf.ps1` saves to `perf-results\` (git-ignored) and compares with the previous run automatically.
 
-**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.1.0_x64-setup.exe` (3.6 MB).
+**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.2.0_x64-setup.exe`.
 Per-machine (Program Files — the SYSTEM service must not live in a user-writable folder). Hooks
 (`app/src-tauri/windows/hooks.nsh`): stop the service before files are replaced, `seek-service install`
 after (now idempotent: updates an existing registration), `seek-service uninstall` on uninstall; the index in
@@ -415,8 +415,48 @@ saved or announced.
 
 ## Next step
 
-**Now (2026-11-20): Decimator slimming**, `docs/superpowers/plans/2026-11-07-decimator-slimming.md`. The faster-scans work it
-waited for has landed.
+**Order agreed with the user (2026-12-08).** v0.1.0 is on GitHub Releases (2026-11-26). The hub runs on the Pi (user confirmed).
+1. **Decimator slimming**, `docs/superpowers/plans/2026-11-07-decimator-slimming.md`: Tasks 1-11 done 2026-12-08, committed with item 2.
+   Much less was cut than planned: ~-300 net lines incl. tests (seek-clean 11,423 → 11,110, `cleanup.rs` 1,400 → 1,315, UI flat),
+   because each agent kept every guard and skipped merges that would weaken one. Structural wins: one executor for normal and admin
+   removals (the helper no longer re-reviews; it checks the approved record, now with `file_id`, so a file swapped during UAC is
+   refused); the backend resolves prepare requests by id against its own records; one folder walk; Places in the helper come
+   from Windows/HKLM only; history lock is an in-process mutex; Apps rows show real icons (letter tile fallback). Checks:
+   `cargo test --workspace` 821 passed, clippy clean, `pnpm test` 172, `pnpm build` ok, real-Recycle-Bin tests (`flows`, `recycle_real`,
+   temp files) 11 passed. Not run: perf, the real window. **Real-window check (user):** a removal, a Program Files leftover (one UAC), Put back
+   right after a removal, the Apps tab icons.
+2. **Storage history + Overview** (spec `docs/superpowers/specs/2026-12-08-seek-history-overview-design.md`, plan
+   `docs/superpowers/plans/2026-12-08-seek-history-overview.md`): built and committed 2026-12-08. seek-core `history.rs`,
+   service `history.rs` (files in `<data dir>\history\`, protocol v6), Tauri `history_get`/`history_past`, Overview area
+   (`components/overview/`, `lib/history.ts`, `lib/headlines.ts`, mock `api/mockHistory.ts`), opens first (`Ctrl+Shift+O`).
+   Look (user-approved after two rounds, "no AI slop"): no cards on grey. A flat band tinted with the selected drive's colour
+   holds the headline and the drives as tabs; the selected tab joins the sheet below (everything on it is that drive); the
+   drive's own fill curve is drawn faintly across the band. Warm-tinted neutrals, no glow blobs, grain or staged entrances.
+   Checks: `cargo test --workspace` pass, clippy clean, `pnpm test` 180, `pnpm build`. **Still open (user):** the real window
+   after `Rebuild Seek.bat` (numbers vs Explorer, `seek memory` idle) and the Decimator real-window check in item 1.
+   **Day by day + fixes (2026-12-09/10), released as v0.2.0:** bars per day/week (`DayBars.tsx`) with a window
+   of about six months of weeks (a month of days), Earlier/Later and sideways scrolling; a grey "No date" bar for files whose
+   dates can't be right (before 1990 or in the future, `EARLIEST_TRUSTED_MS`); the rebuilt past starts after a drive's last
+   six-month quiet stretch (`active_from` in seek-core, so every chart and list agrees); a bar opens its week (`DayPanel.tsx`,
+   `HistoryDay`), Where it went follows the selected week (`Mover.tsx`, `HistoryInside` with `to_ms`, protocol v8); the Overview
+   leftovers card counts what the Leftovers tab counts (`likelyLeftovers`), and "Probably still in use" shows its size;
+   history never stops after the clock was once set ahead (samples go in time order, future ones are hidden until their time,
+   nothing is deleted). Release build: no browser right-click menu, F5, Ctrl+R or Ctrl+P. Checks: 848 Rust, 188 UI tests.
+3. **Open a file on another PC**, through the hub only is fine.
+4. **Smart delete suggestions** (the user's top priority feature): rank what is safe to remove: caches, build outputs, old
+   downloads, big files untouched for a long time. Proposed: local rules + scoring first, inside the Decimator and through its
+   existing review sheet and Recycle Bin path; an LLM is optional and later (privacy: paths would leave the PC). Needs a spec.
+   Same spec: **storage over time** (user's idea). The past comes from the timestamps of files still on disk (deleted files
+   leave no trace; a copy gets a new created date, so use the earlier of created/modified); from then on, save one small
+   per-drive, per-top-folder total each day, plus bytes added and bytes removed that day (counted where changes go through
+   `DeviceIndex::apply`; the deleted row's size is known before it goes), and a short list of big deleted files (name, size,
+   date). Full rescans replace the index, so they need a diff to count their deletes.
+   **The app opens on an Overview** built from this (user, 2026-12-08): a fill line per drive plus added/removed bars, one
+   cheeky headline from the real numbers ("Another 30 GB eaten this month. Your SSD has feelings too."), and the top smart-delete
+   suggestions right under it, so each line ends in a button.
+5. **Linux installers**: Linux has a build for the hub only. The service and app need a Linux port first (named pipes, MFT/USN,
+   Recycle Bin are Windows-only), so this is a port, not packaging. Decide the scope before starting.
+- Code signing: the user wants to avoid paid options. The Tauri updater works without a paid certificate (it uses its own key).
 
 0. **Space view in the real window (user)** — the release binaries were locked while the session ran:
    elevated: `Stop-Service SeekService`; close the Seek window; `cargo build --release -p seek-service -p seek-cli`;

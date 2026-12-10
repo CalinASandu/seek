@@ -40,8 +40,8 @@ impl FileFacts for Timed {
     fn file_id(&self, path: &Path) -> Option<(u32, u64)> {
         self.inner.file_id(path)
     }
-    fn recycle_block(&self, path: &Path, batch_bytes: u64) -> Option<seek_clean::model::Lock> {
-        timed(&self.block_us, &self.block_n, || self.inner.recycle_block(path, batch_bytes))
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<seek_clean::model::Lock> {
+        timed(&self.block_us, &self.block_n, || self.inner.recycle_block(path, inner_suffix, batch_bytes))
     }
 }
 
@@ -119,8 +119,7 @@ pub fn run(fast: bool, fresh: bool) -> anyhow::Result<()> {
                 );
             }
         }
-        ScanEvent::Done => {}
-    });
+    }); // the scan is over when `scan` returns
     let us = |a: &AtomicU64| Duration::from_micros(a.load(Ordering::Relaxed));
     println!("scan     {}  first byte read after {}", secs(t2.elapsed()), first_read.map_or("-".into(), secs));
     println!("  stat         {} calls, {}", facts.stat_n.load(Ordering::Relaxed), secs(us(&facts.stat_us)));

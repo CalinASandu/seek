@@ -436,8 +436,11 @@ describe("Leftovers and the meter", () => {
     expect(screen.queryByText("Code")).toBeNull();
     const heading = screen.getByRole("button", { name: /^Probably still in use/ });
     expect(heading).toHaveAttribute("aria-expanded", "false");
+    expect(heading.textContent).toMatch(/\d+ folders? · [\d.]+ (B|KB|MB|GB)/);
+    expect(screen.getByText(/probably still in use, listed last/)).toBeInTheDocument();
     await user.click(heading);
     expect(await screen.findByText("Code")).toBeInTheDocument();
+    expect(screen.getByText(/An app on this PC may still use these/)).toBeInTheDocument();
   });
 });
 
@@ -768,6 +771,8 @@ describe("Always protect and Reveal from the row menu", () => {
     const base = makeApi();
     const cleanPrepare = vi.fn(base.cleanPrepare);
     const user = await openClean({ ...base, cleanPrepare });
+    const listed = await base.cleanLeftovers();
+    const idOf = (name: string) => listed.find((r) => r.path.endsWith(name))!.id;
     await toLeftovers(user);
     await user.click(screen.getByRole("checkbox", { name: `Select ${PF}` }));
     await user.click(screen.getByRole("checkbox", { name: /Select .*ZoomUpdater-Cache/ }));
@@ -778,8 +783,7 @@ describe("Always protect and Reveal from the row menu", () => {
     await user.click(screen.getByRole("button", { name: "Review…" }));
     await screen.findByRole("dialog", { name: /^Move 1 item/ });
     expect(cleanPrepare).toHaveBeenCalledTimes(1);
-    const sent = JSON.stringify(cleanPrepare.mock.calls[0]![0]);
-    expect(sent).not.toContain("Battle.net");
-    expect(sent).toContain("ZoomUpdater-Cache");
+    // the protected row's id is not sent; only the other ticked row's is
+    expect(cleanPrepare.mock.calls[0]![0]).toMatchObject({ kind: "folders", ids: [idOf("ZoomUpdater-Cache")] });
   });
 });

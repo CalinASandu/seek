@@ -80,6 +80,17 @@ fn every_removal_is_recorded_with_its_reason_and_bin_location() {
 }
 
 #[test]
+fn the_list_is_newest_first_by_move_time_with_ties_keeping_the_later_write_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = History::open(file_in(dir.path()));
+    let tied = Entry { time_ms: 1_005, ..moved(9) };
+    // written out of time order: e5 (1005) was written before e3 (1003) and e9 (also 1005)
+    h.append(&[moved(5), moved(3), tied]).unwrap();
+    let ids: Vec<String> = h.list().into_iter().map(|e| e.id).collect();
+    assert_eq!(ids, ["e9", "e5", "e3"]);
+}
+
+#[test]
 fn a_failed_item_keeps_its_reason() {
     let dir = tempfile::tempdir().unwrap();
     let h = History::open(file_in(dir.path()));
@@ -121,7 +132,7 @@ fn a_removal_still_succeeds_if_history_cant_be_written() {
     let err = h.append(&[moved(1)]).unwrap_err();
     assert!(!err.is_empty());
     // No APPDATA: no history, and it says why.
-    let none = History { target: Err("no appdata".into()), wait: LOCK_WAIT };
+    let none = History { target: Err("no appdata".into()) };
     assert_eq!(none.append(&[moved(1)]).unwrap_err(), "no appdata");
     assert!(none.try_list().is_err());
     assert!(none.list().is_empty());
@@ -139,7 +150,7 @@ fn two_writers_lose_nothing() {
             let file = file.clone();
             let gate = gate.clone();
             std::thread::spawn(move || {
-                // Each writer has its own handle on the file, like separate processes.
+                // Each writer has its own handle on the file.
                 let h = History::open(file);
                 gate.wait();
                 for i in 0..each {
@@ -266,6 +277,8 @@ fn a_batch_asks_the_bin_once_for_everything_that_can_be_restored() {
     assert_eq!(*bin.batches.lock().unwrap(), 1);
     assert_eq!(bin.calls(), 2);
     assert!(out[0].restored && out[1].restored && !out[2].restored);
+    let marked: Vec<_> = h.list().iter().filter(|e| e.put_back_ms.is_some()).map(|e| e.id.clone()).collect();
+    assert_eq!(marked.len(), 2, "both successes are recorded: {marked:?}");
 }
 
 #[test]
@@ -296,7 +309,7 @@ fn a_file_from_a_newer_seek_is_never_changed_or_set_aside() {
     let h = History::open(&file);
     let want = "Recently removed was written by a newer Seek, so this one won't change it.";
     assert_eq!(h.append(&[moved(1)]).unwrap_err(), want);
-    assert_eq!(h.mark_put_back("e1", 5).unwrap_err(), want);
+    assert_eq!(h.mark_put_back(&["e1".to_string()], 5).unwrap_err(), want);
     assert!(h.try_list().is_err());
     assert_eq!(std::fs::read(&file).unwrap(), body);
     let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -318,45 +331,37 @@ fn setting_a_damaged_file_aside_is_reported_with_the_new_name() {
 }
 
 #[test]
-fn a_busy_file_is_not_set_aside() {
+fn a_second_writer_waits_for_the_first() {
     let dir = tempfile::tempdir().unwrap();
     let file = file_in(dir.path());
-    std::fs::write(&file, b"nope").unwrap();
-    let mut h = History::open(&file);
-    h.wait = Duration::from_millis(100);
-    let held = lock(&file, Duration::from_secs(1)).unwrap();
-    let err = h.append(&[moved(1)]).unwrap_err();
-    assert!(err.contains("busy"), "{err}");
-    assert!(!err.to_lowercase().contains("try again"), "{err}");
-    assert_eq!(std::fs::read(&file).unwrap(), b"nope");
+    let held = WRITING.lock().unwrap();
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || History::open(file).append(&[moved(1)]).unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!file.exists(), "the writer must wait while the lock is held");
     drop(held);
-    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(!names.iter().any(|n| n.contains("corrupt")), "{names:?}");
+    writer.join().unwrap();
+    assert_eq!(History::open(&file).list().len(), 1);
 }
 
 #[test]
-fn an_existing_set_aside_name_is_kept() {
+fn a_set_aside_never_replaces_an_existing_file() {
     let dir = tempfile::tempdir().unwrap();
-    let file = file_in(dir.path());
-    std::fs::write(&file, b"nope").unwrap();
-    // Every name the next few hundred milliseconds could pick is taken already.
-    let start = now_ms() - 10;
-    for ms in start..start + 600 {
-        std::fs::write(dir.path().join(format!("cleanup-history.corrupt-{ms}.json")), b"keep").unwrap();
+    let (damaged, taken) = (dir.path().join("damaged"), dir.path().join("taken"));
+    std::fs::write(&damaged, b"nope").unwrap();
+    std::fs::write(&taken, b"keep").unwrap();
+    assert!(rename_new(&damaged, &taken).is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&damaged).unwrap(), b"nope", "the damaged file stays where it was");
+    // And two set-asides in a row keep both files, under different names.
+    for _ in 0..2 {
+        std::fs::write(file_in(dir.path()), b"nope").unwrap();
+        History::open(file_in(dir.path())).append(&[moved(1)]).unwrap();
     }
-    History::open(&file).append(&[moved(1)]).unwrap();
-    let mut fresh = 0;
-    for e in std::fs::read_dir(dir.path()).unwrap() {
-        let e = e.unwrap();
-        if e.file_name().to_string_lossy().starts_with("cleanup-history.corrupt-") {
-            match std::fs::read(e.path()).unwrap().as_slice() {
-                b"keep" => {}
-                b"nope" => fresh += 1,
-                other => panic!("{:?} changed to {other:?}", e.path()),
-            }
-        }
-    }
-    assert_eq!(fresh, 1);
+    let kept = std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".corrupt-")).count();
+    assert_eq!(kept, 2);
 }
 
 #[test]

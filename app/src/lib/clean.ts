@@ -1,4 +1,4 @@
-import type { DupCopy, DupGroup, Level, Lock } from "../api/types";
+import type { DupCopy, DupGroup, LeftoverRow, Level, Lock } from "../api/types";
 
 /** The level, always written out; colour and the bars only repeat it. */
 export const LEVEL_TEXT: Record<Level, string> = {
@@ -8,10 +8,16 @@ export const LEVEL_TEXT: Record<Level, string> = {
   probablyInUse: "Probably still in use",
 };
 
+/**
+ * The leftovers worth counting: everything but the folders of apps probably still in use. The Leftovers tab's total
+ * and the Overview's card both count these, so they always agree.
+ */
+export function likelyLeftovers(rows: LeftoverRow[]): LeftoverRow[] {
+  return rows.filter((r) => r.level !== "probablyInUse");
+}
+
 /** Bars filled out of four. */
 export const LEVEL_BARS: Record<Level, number> = { veryLikely: 4, likely: 3, notSure: 2, probablyInUse: 1 };
-
-export const LEVEL_ORDER: Level[] = ["veryLikely", "likely", "notSure", "probablyInUse"];
 
 /**
  * Why a row can't be ticked, in plain words. Mirrors `reasons.rs::lock_reason` (which is phrased for
@@ -93,6 +99,7 @@ export const WHY_VERB: Record<string, string> = {
   leftover: "Leftover",
   uninstall: "Left after uninstall",
   staleData: "Seek's old data",
+  picked: "Picked in Overview",
 };
 
 /** The groups a tab shows: at least one copy can really be removed, and (if a drive is picked) one copy is on it. */

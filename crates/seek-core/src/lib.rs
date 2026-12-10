@@ -1,6 +1,7 @@
 //! Seek core: device model, in-memory index, query language, search engine and persistence.
 //! Must stay free of OS-specific dependencies.
 
+pub mod history;
 pub mod index;
 pub mod matcher;
 pub mod model;

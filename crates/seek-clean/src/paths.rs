@@ -8,6 +8,7 @@ use std::path::Path;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFinalPathNameByHandleW, GetLongPathNameW, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -155,25 +156,78 @@ fn long_path(path: &str) -> Option<String> {
     }
 }
 
-/// A handle opened only to ask questions (no data access), closed on drop.
-pub(crate) struct QueryHandle(pub(crate) HANDLE);
+/// The letter of a path that starts `X:` (a drive path or a drive root), as written. The one place
+/// that says what a drive-letter prefix is; callers add their own rule for what may follow.
+pub(crate) fn drive_letter(s: &str) -> Option<char> {
+    match s.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => Some(*d as char),
+        _ => None,
+    }
+}
 
-impl Drop for QueryHandle {
+/// True for `X:\...` or `X:/...` only. Relative paths, UNC and `\\?\` paths, `::{CLSID}` shell
+/// names and `shell:` names are all refused, and so is an odd spelling (`has_odd_spelling`), before
+/// Windows gets to resolve them.
+pub fn is_plain_drive_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    drive_letter(&s).is_some() && matches!(s.as_bytes().get(2), Some(b'\\' | b'/')) && !has_odd_spelling(path)
+}
+
+/// A folder the recycle bin or the system keeps for itself, on any drive, in any case. `canon` form.
+pub(crate) fn in_system_store(canon_path: &str) -> bool {
+    canon_path
+        .split('\\')
+        .any(|s| s == "$recycle.bin" || s == "system volume information")
+}
+
+/// A Win32 handle closed exactly once, on drop. An invalid handle is not closed.
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+// SAFETY: a kernel handle is just a number the kernel keeps for the process; any thread may use
+// or close it.
+unsafe impl Send for OwnedHandle {}
+
+impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        // SAFETY: the handle was returned by CreateFileW and is closed exactly once.
-        unsafe {
-            let _ = CloseHandle(self.0);
+        if !self.0.is_invalid() {
+            // SAFETY: the handle came from the call that opened it and is closed only here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
         }
+    }
+}
+
+/// A COM apartment entered on the calling thread, left on drop. Hold it for as long as COM
+/// objects made on this thread live: declare it before them so it drops after them.
+pub(crate) struct Com;
+
+impl Com {
+    /// Enters a single-threaded apartment (plus `extra` flags). The error text names the failure.
+    pub(crate) fn enter(extra: COINIT) -> Result<Com, String> {
+        // SAFETY: balanced by the CoUninitialize in Drop, on this same thread, only if this succeeded.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | extra) };
+        if hr.is_err() {
+            return Err(format!("CoInitializeEx failed: {hr:?}"));
+        }
+        Ok(Com)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: `enter` succeeded on this thread.
+        unsafe { CoUninitialize() };
     }
 }
 
 /// Opens a file or folder without reading its contents and without following a link in the
 /// last segment. Parent links are still followed by Windows, which `real_location` relies on.
-pub(crate) fn open_query(path: &Path) -> Option<QueryHandle> {
+pub(crate) fn open_query(path: &Path) -> Option<OwnedHandle> {
     open_flags(path, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
-fn open_flags(path: &Path, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<QueryHandle> {
+fn open_flags(path: &Path, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<OwnedHandle> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     let h = unsafe {
@@ -187,26 +241,27 @@ fn open_flags(path: &Path, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<QueryHand
             None,
         )
     };
-    h.ok().map(QueryHandle)
+    h.ok().map(OwnedHandle)
 }
 
 /// Where an existing path really is, in `canon` form, with every link in its parents resolved
 /// (a junction into `C:\Windows` shows up as `c:\windows\...`). A link in the last segment is
 /// reported as itself. `None` if it can't be opened.
 pub fn real_location(path: &Path) -> Option<String> {
-    final_path(&open_query(path)?)
+    final_path(open_query(path)?.0)
 }
 
 /// Like `real_location`, but a link in the last segment is followed to its target too.
 pub fn target_location(path: &Path) -> Option<String> {
-    final_path(&open_flags(path, FILE_FLAG_BACKUP_SEMANTICS)?)
+    final_path(open_flags(path, FILE_FLAG_BACKUP_SEMANTICS)?.0)
 }
 
-fn final_path(h: &QueryHandle) -> Option<String> {
+/// Where an open handle really is, in `canon` form. `h` must stay valid for the call.
+pub(crate) fn final_path(h: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     loop {
         // SAFETY: `h` is a valid handle and `buf` a valid buffer.
-        let n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+        let n = unsafe { GetFinalPathNameByHandleW(h, &mut buf, FILE_NAME_NORMALIZED) } as usize;
         if n == 0 {
             return None;
         }

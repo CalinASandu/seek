@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Threading::{
@@ -13,21 +13,9 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::paths::canon_lexical;
+use crate::paths::{canon_lexical, OwnedHandle as Handle};
 
 const MISMATCH: &str = "This admin step is not running as the same Windows account as the Seek window that asked for it, so nothing was removed. Answer the prompt with your own account.";
-
-/// Closes the handle once, whatever way out.
-struct Handle(HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from OpenProcess or OpenProcessToken and is closed only here.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
 
 /// What the elevated process learned about itself and about the window that started it.
 #[derive(Clone, Debug)]

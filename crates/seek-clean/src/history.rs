@@ -2,14 +2,16 @@
 //! and an item still in the Recycle Bin can be put back from it.
 //!
 //! The file is `{ "version": 1, "entries": [...] }`, oldest first. Every change is read, merged and
-//! written back under a lock file, through a temp file and a rename, so two windows never lose each
-//! other's entries and a crash never leaves half a file. Nothing in this module deletes a file: a
-//! file that can't be read is renamed aside, never removed.
+//! written back under one process-wide lock, through a temp file and a rename, so two writers never
+//! lose each other's entries and a crash never leaves half a file. Nothing in this module deletes a
+//! file: a file that can't be read is renamed aside, never removed.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::Write as _;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -21,9 +23,6 @@ use crate::model::Why;
 /// The history keeps this many entries; older ones fall off the front.
 pub const MAX_ENTRIES: usize = 10_000;
 
-/// How long a writer waits for another writer, and how often it looks again.
-const LOCK_WAIT: Duration = Duration::from_secs(3);
-const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// How long the final rename keeps trying when something (a virus scanner, a reader) holds the file.
 const RENAME_WAIT: Duration = Duration::from_secs(1);
 const RENAME_RETRY: Duration = Duration::from_millis(50);
@@ -170,16 +169,18 @@ enum Load {
     WriteSettingAside,
 }
 
+/// Held by every change to the history file. Only the Seek window writes it (one instance, and the
+/// admin helper writes none), so one lock in the process is enough.
+static WRITING: Mutex<()> = Mutex::new(());
+
 /// The history file. Holds only where the file is, so it is cheap to share.
 pub struct History {
     target: Result<PathBuf, String>,
-    /// How long a change waits for another writer.
-    wait: Duration,
 }
 
 impl History {
     pub fn open(path: impl Into<PathBuf>) -> History {
-        History { target: Ok(path.into()), wait: LOCK_WAIT }
+        History { target: Ok(path.into()) }
     }
 
     /// The history in `%APPDATA%\Seek`. With no APPDATA there is no history: every call says why.
@@ -188,32 +189,45 @@ impl History {
             .filter(|v| !v.is_empty())
             .map(|v| PathBuf::from(v).join("Seek").join("cleanup-history.json"))
             .ok_or_else(|| NO_APPDATA.to_string());
-        History { target, wait: LOCK_WAIT }
+        History { target }
     }
 
     fn path(&self) -> Result<&Path, String> {
         self.target.as_deref().map_err(Clone::clone)
     }
 
-    /// Adds entries (oldest first), keeping the newest [`MAX_ENTRIES`]. A file that can't be read
-    /// as history is set aside first and a new one started: the entries are still recorded and
-    /// the answer is a note saying so. A file from a newer Seek is never changed (an error).
-    pub fn append(&self, entries: &[Entry]) -> Result<Option<String>, String> {
+    /// Reads the file, applies `edit`, writes it back, all under [`WRITING`]. The note is the one
+    /// `load` gives when it set a damaged file aside.
+    fn change(&self, mode: Load, edit: impl FnOnce(&mut Vec<Entry>)) -> Result<Option<String>, String> {
         let path = self.path()?;
-        let _lock = lock(path, self.wait)?;
-        let (mut all, note) = load(path, Load::WriteSettingAside)?;
-        all.extend_from_slice(entries);
-        if all.len() > MAX_ENTRIES {
-            all.drain(..all.len() - MAX_ENTRIES);
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Recently removed's folder couldn't be made ({}).", plain_io(&e)))?;
         }
+        let (mut all, note) = load(path, mode)?;
+        edit(&mut all);
         store(path, &all)?;
         Ok(note)
     }
 
-    /// Newest first. An error says why the history can't be read; the file is left alone.
+    /// Adds entries (oldest first), keeping the newest [`MAX_ENTRIES`]. A file that can't be read
+    /// as history is set aside first and a new one started: the entries are still recorded and
+    /// the answer is a note saying so. A file from a newer Seek is never changed (an error).
+    pub fn append(&self, entries: &[Entry]) -> Result<Option<String>, String> {
+        self.change(Load::WriteSettingAside, |all| {
+            all.extend_from_slice(entries);
+            if all.len() > MAX_ENTRIES {
+                all.drain(..all.len() - MAX_ENTRIES);
+            }
+        })
+    }
+
+    /// Newest first (by when each was moved; a tie keeps the later write first), the one place the
+    /// order is made. An error says why the history can't be read; the file is left alone.
     pub fn try_list(&self) -> Result<Vec<Entry>, String> {
         let (mut all, _) = load(self.path()?, Load::Read)?;
         all.reverse();
+        all.sort_by_key(|e| std::cmp::Reverse(e.time_ms));
         Ok(all)
     }
 
@@ -222,40 +236,14 @@ impl History {
         self.try_list().unwrap_or_default()
     }
 
-    /// Records that the entry was put back.
-    pub fn mark_put_back(&self, id: &str, when_ms: i64) -> Result<(), String> {
-        let path = self.path()?;
-        let _lock = lock(path, self.wait)?;
-        let (mut all, _) = load(path, Load::Write)?;
-        let entry = all.iter_mut().find(|e| e.id == id).ok_or("That entry is no longer in Recently removed.")?;
-        entry.put_back_ms = Some(when_ms);
-        store(path, &all)
-    }
-}
-
-/// Takes the lock file `cleanup-history.lock` beside the history, opened so nobody else can open it
-/// (share mode 0), and holds it until the returned file drops. Waits up to `wait` while someone
-/// else holds it (a sharing violation); any other failure, access denied included, is final. The
-/// lock file itself is never deleted: an empty file left behind is the point.
-fn lock(history: &Path, wait: Duration) -> Result<std::fs::File, String> {
-    if let Some(dir) = history.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Recently removed's folder couldn't be made ({}).", plain_io(&e)))?;
-    }
-    let lock_path = history.with_extension("lock");
-    let start = Instant::now();
-    loop {
-        let opened = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&lock_path);
-        match opened {
-            Ok(f) => return Ok(f),
-            // 32 sharing violation, 33 lock violation: another writer has it.
-            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
-                if start.elapsed() >= wait {
-                    return Err("Recently removed is busy: another Seek window is writing it.".into());
-                }
-                std::thread::sleep(LOCK_RETRY);
+    /// Records, in one write, that these entries were put back. An id no longer in the file is skipped.
+    pub fn mark_put_back(&self, ids: &[String], when_ms: i64) -> Result<(), String> {
+        self.change(Load::Write, |all| {
+            for e in all.iter_mut().filter(|e| ids.contains(&e.id)) {
+                e.put_back_ms = Some(when_ms);
             }
-            Err(e) => return Err(format!("Recently removed couldn't be locked for writing ({}).", plain_io(&e))),
-        }
+        })
+        .map(drop)
     }
 }
 
@@ -278,24 +266,20 @@ fn load(path: &Path, mode: Load) -> Result<(Vec<Entry>, Option<String>), String>
     }
 }
 
-/// Renames the damaged file to `cleanup-history.corrupt-<ms>.json` and returns that name. The
-/// rename fails if the name is taken (no replace flag), and then the next millisecond is tried, so
-/// an earlier set-aside file is never overwritten.
+/// Renames the damaged file to `cleanup-history.corrupt-<random>.json` and returns that name.
 fn set_aside(path: &Path) -> Result<String, String> {
-    const EXISTS: [i32; 2] = [0x8007_0050_u32 as i32, 0x8007_00B7_u32 as i32]; // file exists, already exists
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut ms = now_ms();
-    for _ in 0..1000 {
-        let name = format!("cleanup-history.corrupt-{ms}.json");
-        let (from, to) = (HSTRING::from(path.as_os_str()), HSTRING::from(dir.join(&name).as_os_str()));
-        // SAFETY: plain call on two NUL-terminated strings that live through it.
-        match unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) } {
-            Ok(()) => return Ok(name),
-            Err(e) if EXISTS.contains(&e.code().0) => ms += 1,
-            Err(e) => return Err(format!("Recently removed is damaged, and setting it aside failed ({}).", e.message().trim())),
-        }
-    }
-    Err("Recently removed is damaged, and no name was free to set it aside under.".into())
+    let name = format!("cleanup-history.corrupt-{:016x}.json", RandomState::new().build_hasher().finish());
+    rename_new(path, &path.with_file_name(&name))
+        .map(|()| name)
+        .map_err(|e| format!("Recently removed is damaged, and setting it aside failed ({e})."))
+}
+
+/// Renames `from` to `to`, and fails if `to` exists: no replace flag, so a file already there is
+/// never overwritten.
+fn rename_new(from: &Path, to: &Path) -> Result<(), String> {
+    let (from, to) = (HSTRING::from(from.as_os_str()), HSTRING::from(to.as_os_str()));
+    // SAFETY: plain call on two NUL-terminated strings that live through it.
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(|e| e.message().trim().to_string())
 }
 
 fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -400,19 +384,35 @@ fn answer(entry: &Entry, restored: Result<(), String>) -> PutBackResult {
     }
 }
 
-/// Puts one entry back. Never touches the history; the caller records a success.
-pub fn put_back(entry: &Entry, bin: &dyn BinRestore) -> PutBackResult {
-    match ready(entry) {
-        Ready::Refused(refusal) => refusal,
-        Ready::Taken(bin_path) => match bin.listed(&[bin_path]) {
-            Ok(listed) if listed == [false] => back_in_folder(entry),
-            _ => something_new(entry),
-        },
-        Ready::Go((bin_path, original, near)) => answer(entry, bin.restore(&bin_path, &original, near)),
-    }
+/// The one planner for put back: each entry is judged without the bin, then the bin is listed once
+/// (for entries whose original path is taken) and asked once (for the rest). One answer per entry,
+/// in order. Never touches the history; the caller records the successes.
+fn restore_entries(entries: &[&Entry], bin: &dyn BinRestore) -> Vec<PutBackResult> {
+    let steps: Vec<Ready> = entries.iter().map(|e| ready(e)).collect();
+    let taken: Vec<String> = steps.iter().filter_map(|r| if let Ready::Taken(b) = r { Some(b.clone()) } else { None }).collect();
+    let mut listed = if taken.is_empty() { vec![].into_iter() } else { bin.listed(&taken).unwrap_or_default().into_iter() };
+    let jobs: Vec<RestoreJob> = steps.iter().filter_map(|r| if let Ready::Go(j) = r { Some(j.clone()) } else { None }).collect();
+    let mut restored = if jobs.is_empty() { vec![] } else { bin.restore_all(&jobs) }.into_iter();
+    entries
+        .iter()
+        .zip(steps)
+        .map(|(entry, step)| match step {
+            Ready::Refused(refusal) => refusal,
+            Ready::Taken(_) => match listed.next() {
+                Some(false) => back_in_folder(entry),
+                _ => something_new(entry),
+            },
+            Ready::Go(_) => answer(entry, restored.next().unwrap_or_else(|| Err("The Recycle Bin gave no answer.".into()))),
+        })
+        .collect()
 }
 
-/// Puts back every listed entry and records each success. The bin is listed once for the batch.
+/// Puts one entry back. Never touches the history; the caller records a success.
+pub fn put_back(entry: &Entry, bin: &dyn BinRestore) -> PutBackResult {
+    restore_entries(&[entry], bin).remove(0)
+}
+
+/// Puts back every listed entry and records the successes in one history write.
 pub fn put_back_ids(history: &History, bin: &dyn BinRestore, ids: &[String]) -> Vec<PutBackResult> {
     let entries = match history.try_list() {
         Ok(e) => e,
@@ -420,43 +420,26 @@ pub fn put_back_ids(history: &History, bin: &dyn BinRestore, ids: &[String]) -> 
             return ids.iter().map(|id| PutBackResult { id: id.clone(), restored: false, reason: Some(why.clone()) }).collect();
         }
     };
-    // Per id: the entry (if it is still there) and what to do with it.
-    let mut plan: Vec<(String, Option<&Entry>, Ready)> = Vec::new();
-    for id in ids {
-        plan.push(match entries.iter().find(|e| &e.id == id) {
-            None => {
-                let gone = PutBackResult { id: id.clone(), restored: false, reason: Some("That entry is no longer in Recently removed.".into()) };
-                (id.clone(), None, Ready::Refused(gone))
-            }
-            Some(entry) => (id.clone(), Some(entry), ready(entry)),
-        });
-    }
-    // Entries whose original path is taken: one listing of the bin settles which are back in their folder.
-    let taken: Vec<String> = plan.iter().filter_map(|(_, _, r)| if let Ready::Taken(b) = r { Some(b.clone()) } else { None }).collect();
-    let mut listed = if taken.is_empty() { vec![].into_iter() } else { bin.listed(&taken).unwrap_or_default().into_iter() };
-    let jobs: Vec<RestoreJob> = plan.iter().filter_map(|(_, _, r)| if let Ready::Go(j) = r { Some(j.clone()) } else { None }).collect();
-    let mut restored = if jobs.is_empty() { vec![] } else { bin.restore_all(&jobs) }.into_iter();
-    let record = |id: &str, mut result: PutBackResult| {
-        if result.restored {
-            if let Err(e) = history.mark_put_back(id, now_ms()) {
-                result.reason = Some(format!("Recently removed couldn't record it. {e}"));
+    let looked: Vec<Option<&Entry>> = ids.iter().map(|id| entries.iter().find(|e| &e.id == id)).collect();
+    let found: Vec<&Entry> = looked.iter().flatten().copied().collect();
+    let mut answers = restore_entries(&found, bin).into_iter();
+    let mut results: Vec<PutBackResult> = ids
+        .iter()
+        .zip(&looked)
+        .map(|(id, entry)| match entry {
+            Some(_) => answers.next().expect("one answer per entry"),
+            None => PutBackResult { id: id.clone(), restored: false, reason: Some("That entry is no longer in Recently removed.".into()) },
+        })
+        .collect();
+    let done: Vec<String> = results.iter().filter(|r| r.restored).map(|r| r.id.clone()).collect();
+    if !done.is_empty() {
+        if let Err(e) = history.mark_put_back(&done, now_ms()) {
+            for r in results.iter_mut().filter(|r| r.restored) {
+                r.reason = Some(format!("Recently removed couldn't record it. {e}"));
             }
         }
-        result
-    };
-    plan.into_iter()
-        .map(|(id, entry, step)| match (entry, step) {
-            (_, Ready::Refused(refusal)) => refusal,
-            (Some(entry), Ready::Taken(_)) => match listed.next() {
-                Some(false) => record(&id, back_in_folder(entry)),
-                _ => something_new(entry),
-            },
-            (Some(entry), Ready::Go(_)) => {
-                record(&id, answer(entry, restored.next().unwrap_or_else(|| Err("The Recycle Bin gave no answer.".into()))))
-            }
-            (None, _) => PutBackResult { id, restored: false, reason: Some("That entry is no longer in Recently removed.".into()) },
-        })
-        .collect()
+    }
+    results
 }
 
 #[cfg(test)]
