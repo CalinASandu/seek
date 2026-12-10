@@ -3846,7 +3846,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seek-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -3870,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "seek-clean"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "seek-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3904,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "seek-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3921,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "seek-hub"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake2",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "seek-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "seek-core",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "seek-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jwalk",
  "notify",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "seek-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "seek-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
