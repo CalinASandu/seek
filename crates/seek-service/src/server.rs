@@ -87,6 +87,21 @@ pub async fn serve(
     }
 }
 
+/// Writes one reply. A reply too big for one frame goes out as an error under the same id, so the
+/// caller is not left waiting and later replies still go out. Errs only when the pipe itself fails.
+async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
+    wr: &mut W,
+    msg: &Envelope<Response>,
+) -> std::io::Result<()> {
+    match write_frame(wr, msg).await {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            let message = "This answer is too large to send. Narrow the search.".to_string();
+            write_frame(wr, &Envelope { id: msg.id, body: Response::Error { message } }).await
+        }
+        r => r,
+    }
+}
+
 async fn handle_connection(pipe: NamedPipeServer, state: Arc<State>) {
     let caller = state.source.caller(&pipe);
     let hidden = access::hidden_folders(&caller, state.source.profiles());
@@ -106,7 +121,7 @@ async fn handle_connection(pipe: NamedPipeServer, state: Arc<State>) {
     let (tx, mut rx) = mpsc::channel::<Envelope<Response>>(64);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_frame(&mut wr, &msg).await.is_err() {
+            if write_reply(&mut wr, &msg).await.is_err() {
                 break;
             }
         }
@@ -966,6 +981,23 @@ mod same_size_tests {
         assert_eq!(groups_in_page(&sizes, 0), 1, "always one group");
         assert_eq!(groups_in_page(&[(5, 30_000), (4, 2)], u32::MAX), 1, "one group may exceed the cap");
         assert_eq!(groups_in_page(&[], 10), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reply_too_large_for_a_frame_becomes_an_error_and_later_replies_still_go_out() {
+        let (mut wr, mut rd) = tokio::io::duplex(1 << 16);
+        let huge = Envelope {
+            id: 7,
+            body: Response::Error { message: "x".repeat(seek_ipc::MAX_FRAME_BYTES) },
+        };
+        write_reply(&mut wr, &huge).await.unwrap();
+        let next = Envelope { id: 8, body: Response::Error { message: "ok".into() } };
+        write_reply(&mut wr, &next).await.unwrap();
+        let first: Envelope<Response> = read_frame(&mut rd).await.unwrap().unwrap();
+        assert_eq!(first.id, 7);
+        assert!(matches!(first.body, Response::Error { ref message } if message.contains("too large")));
+        let second: Envelope<Response> = read_frame(&mut rd).await.unwrap().unwrap();
+        assert_eq!(second.id, 8);
     }
 
     #[test]

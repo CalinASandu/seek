@@ -268,6 +268,8 @@ pub fn read_index_head(path: &Path) -> Result<IndexHeader, Error> {
     check_index_head(&head)
 }
 
+/// Loads an index file this PC wrote itself. Unlike a copy from another PC it has no size cap: a drive with
+/// millions of files unpacks to more than [`MAX_INDEX_PLAIN`] and would otherwise never load again.
 pub fn load_index(path: &Path) -> Result<(IndexHeader, DeviceIndex), Error> {
-    decode_index(&std::fs::read(path)?)
+    decode_index_limited(&std::fs::read(path)?, 1 << 40)
 }

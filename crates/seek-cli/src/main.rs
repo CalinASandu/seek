@@ -281,14 +281,24 @@ fn remote(q: &str, limit: u32, sort: SortKey, descending: bool) -> anyhow::Resul
             Response::SearchError { message, position } => bail!("query error at {position}: {message}"),
             other => bail!("unexpected reply: {other:?}"),
         };
-        let rows = match c.request(Request::FetchRows { search_id: id, offset: 0, limit }).await? {
-            Response::Rows { rows, .. } => rows,
-            other => bail!("unexpected reply: {other:?}"),
-        };
+        let mut rows = Vec::new();
+        for (offset, limit) in pages(u64::from(limit).min(total)) {
+            match c.request(Request::FetchRows { search_id: id, offset, limit }).await? {
+                Response::Rows { rows: page, .. } => rows.extend(page),
+                other => bail!("unexpected reply: {other:?}"),
+            }
+        }
         print_rows(&rows);
         println!("{total} results in {ms:.1} ms");
         Ok(())
     })
+}
+
+/// `(offset, limit)` fetches for `wanted` rows: the service sends at most 500 rows per fetch and says nothing
+/// when it cuts a longer request short.
+fn pages(wanted: u64) -> impl Iterator<Item = (u32, u32)> {
+    const PAGE: u64 = 500;
+    (0..wanted.div_ceil(PAGE)).map(move |i| ((i * PAGE) as u32, (wanted - i * PAGE).min(PAGE) as u32))
 }
 
 /// `90 s ago`, `12 min ago`, `3 h ago`, `2 days ago`; `never` for 0.
@@ -297,7 +307,7 @@ fn ago(ms: i64) -> String {
         return "never".into();
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    match (now - ms) / 1000 {
+    match ((now - ms) / 1000).max(0) {
         s if s < 120 => format!("{s} s ago"),
         s if s < 7200 => format!("{} min ago", s / 60),
         s if s < 172_800 => format!("{} h ago", s / 3600),
@@ -453,4 +463,22 @@ fn human(bytes: u64) -> String {
         u += 1;
     }
     if u == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_limit_is_fetched_in_pages_the_service_will_fill() {
+        assert_eq!(pages(1200).collect::<Vec<_>>(), [(0, 500), (500, 500), (1000, 200)]);
+        assert_eq!(pages(500).collect::<Vec<_>>(), [(0, 500)]);
+        assert_eq!(pages(0).count(), 0);
+    }
+
+    #[test]
+    fn a_date_ahead_of_the_clock_is_not_negative_seconds() {
+        let ahead = chrono_now() + 3_600_000;
+        assert_eq!(ago(ahead), "0 s ago");
+    }
 }

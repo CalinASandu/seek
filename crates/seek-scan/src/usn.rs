@@ -101,8 +101,15 @@ pub struct UsnRecord {
 /// Parses the output of `FSCTL_READ_USN_JOURNAL`: next USN followed by `USN_RECORD_V2`s.
 /// Stops quietly at the first truncated or non-V2 record.
 pub fn parse_usn_buffer(buf: &[u8]) -> (i64, Vec<UsnRecord>) {
+    let (next, records, _) = parse_usn(buf);
+    (next, records)
+}
+
+/// Like [`parse_usn_buffer`], plus whether every record was read: when not, the records after the
+/// bad one are lost and the cursor must not move past them.
+fn parse_usn(buf: &[u8]) -> (i64, Vec<UsnRecord>, bool) {
     let Some(next) = buf.get(..8) else {
-        return (0, Vec::new());
+        return (0, Vec::new(), true);
     };
     let next_usn = i64::from_le_bytes(next.try_into().unwrap());
     let mut records = Vec::new();
@@ -167,7 +174,7 @@ pub fn parse_usn_buffer(buf: &[u8]) -> (i64, Vec<UsnRecord>) {
         }
         off += len;
     }
-    (next_usn, records)
+    (next_usn, records, off >= buf.len())
 }
 
 /// Follows the NTFS change journal from a [`Checkpoint`].
@@ -225,7 +232,11 @@ impl UsnFollower {
                 )
             }
             .map_err(map_follow)? as usize;
-            let (next, mut recs) = parse_usn_buffer(&buf[..n.min(buf.len())]);
+            let (next, mut recs, whole) = parse_usn(&buf[..n.min(buf.len())]);
+            if !whole {
+                // a record we could not read: moving on would lose it, so have the drive rescanned
+                return Err(FollowError::JournalReset);
+            }
             let progressed = next > self.next_usn;
             if progressed {
                 self.next_usn = next;
@@ -348,6 +359,19 @@ mod tests {
             USN_REASON_FILE_DELETE
         );
         assert_eq!(recs[1].name, "Ünï.md");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_reported_not_skipped() {
+        let mut buf = 7i64.to_le_bytes().to_vec();
+        buf.extend(usn_record(1, 5, 0x100, 0, "a.txt"));
+        assert!(parse_usn(&buf).2, "a whole buffer");
+        let mut bad = usn_record(2, 5, 0x100, 0, "b.txt");
+        bad[0..4].copy_from_slice(&4u32.to_le_bytes()); // a length shorter than any record
+        buf.extend(bad);
+        let (_, recs, whole) = parse_usn(&buf);
+        assert_eq!(recs.len(), 1);
+        assert!(!whole, "the cursor must not move past b.txt");
     }
 
     #[test]

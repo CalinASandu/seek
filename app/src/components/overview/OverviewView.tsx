@@ -43,6 +43,8 @@ interface FreeUp {
   freed: number;
 }
 
+const NO_HISTORY: DriveHistory = { version: 1, fill: [], folders: [], gone: [] };
+const NO_PAST = { months: [] as PastMonth[], undatedBytes: 0, undatedFiles: 0 };
 const HEADLINE_KEY = "seek.headline";
 const RANGE_KEY = "seek.overviewRange";
 const MODE_KEY = "seek.overviewMode";
@@ -133,7 +135,11 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: P
     let live = true;
     void Promise.all(
       drives.map(async (d) => {
-        const [history, past] = await Promise.all([api.historyGet(d.id, 0), api.historyPast(d.id)]);
+        // one drive that can't give its history must not take the others' lines with it: it shows as having none
+        const [history, past] = await Promise.all([
+          api.historyGet(d.id, 0).catch((): DriveHistory => NO_HISTORY),
+          api.historyPast(d.id).catch(() => NO_PAST),
+        ]);
         return [d.id, { history, past: past.months, undated: { bytes: past.undatedBytes, files: past.undatedFiles } }] as const;
       }),
     ).then((rows) => live && setData(Object.fromEntries(rows)), () => undefined);

@@ -68,12 +68,18 @@ export function folderOf(path: string): string {
   return i <= 0 ? path : path.slice(0, i);
 }
 
+/** `i`, moved back one if it sits between the two halves of an emoji (or any other character outside the basic plane). */
+export function cutAt(s: string, i: number): number {
+  const c = s.charCodeAt(i);
+  return c >= 0xdc00 && c <= 0xdfff && i > 0 ? i - 1 : i;
+}
+
 /** Splits a path so the end (the name) stays visible when the start is cut: `head` shrinks, `tail` doesn't. */
 export function splitTail(path: string, keep = 36): { head: string; tail: string } {
   const i = path.lastIndexOf("\\");
   if (i < 0) return { head: "", tail: path };
   // the separator goes with the name, so a cut path reads like C:\Users\Ca…\name
-  const cut = path.length - i - 1 > keep ? path.length - keep : i;
+  const cut = path.length - i - 1 > keep ? cutAt(path, path.length - keep) : i;
   return { head: path.slice(0, cut), tail: path.slice(cut) };
 }
 

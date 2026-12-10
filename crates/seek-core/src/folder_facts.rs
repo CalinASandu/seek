@@ -140,7 +140,7 @@ pub fn folder_facts(ix: &DeviceIndex, hidden: Option<&[bool]>, rows: &[u32]) -> 
         }
         d
     };
-    let mut by_depth: Vec<usize> = (0..rows.len()).filter(|&i| target_of[rows[i] as usize] == i as u32).collect();
+    let mut by_depth: Vec<usize> = (0..rows.len()).filter(|&i| target_of.get(rows[i] as usize) == Some(&(i as u32))).collect();
     by_depth.sort_by_key(|&i| std::cmp::Reverse(depth(i)));
     for i in by_depth {
         let o = owner[rows[i] as usize];
@@ -280,5 +280,14 @@ mod tests {
         let f = folder_facts(&ix, None, &[row(&ix, "App")]);
         assert_eq!(f[0].size, 120);
         assert!(!f[0].has_programs);
+    }
+
+    #[test]
+    fn a_row_that_is_not_in_the_index_gets_an_empty_answer_instead_of_a_panic() {
+        let ix = index();
+        let app = row(&ix, "App");
+        let facts = folder_facts(&ix, None, &[999_999, app]);
+        assert_eq!(facts[0], FolderFact::default());
+        assert!(facts[1].has_files);
     }
 }

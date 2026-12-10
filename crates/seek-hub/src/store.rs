@@ -359,7 +359,9 @@ impl Store {
         };
         p.last_seen_ms = now_ms;
         let saved = i.seen_saved.get(&host).copied().unwrap_or(i64::MIN);
-        if now_ms.saturating_sub(saved) >= TOUCH_SAVE_MS {
+        // a clock that went back (it was set ahead once) must not hold the file at the future time
+        let diff = now_ms.saturating_sub(saved);
+        if !(0..TOUCH_SAVE_MS).contains(&diff) {
             if let Err(e) = i.save_pcs() {
                 tracing::warn!("saving {PCS_FILE} failed: {e}");
             }

@@ -507,7 +507,8 @@ fn is_drive_root(p: &str) -> bool {
     p.len() == 2 && p.as_bytes()[1] == b':'
 }
 
-/// Windows folder, `$Recycle.Bin` and `System Volume Information` at a drive root, drive roots.
+/// Windows folder, drive roots, and the folders Windows keeps at a drive root for itself: the
+/// Recycle Bin, restore points, recovery and boot files, setup rollback and the previous Windows.
 fn is_system(places: &Places, p: &str) -> bool {
     if is_drive_root(p) || is_inside(p, &places.windows) {
         return true;
@@ -515,7 +516,16 @@ fn is_system(places: &Places, p: &str) -> bool {
     let b = p.as_bytes();
     if b.len() > 2 && b[1] == b':' {
         let first = p.split('\\').nth(1).unwrap_or("");
-        return first == "$recycle.bin" || first == "system volume information";
+        return matches!(
+            first,
+            "$recycle.bin"
+                | "system volume information"
+                | "recovery"
+                | "$winreagent"
+                | "config.msi"
+                | "windows.old"
+                | "boot"
+        );
     }
     false
 }
@@ -592,6 +602,23 @@ mod tests {
         }
         assert_eq!(lock(r"D:\Photos\a.jpg", Why::Duplicate), None);
         assert!(!hidden(r"D:\Photos"));
+    }
+
+    #[test]
+    fn recovery_and_setup_folders_at_a_drive_root_are_locked() {
+        for p in [
+            r"C:\Recovery\WindowsRE\Winre.wim",
+            r"C:\$WinREAgent\Scratch\x",
+            r"c:\CONFIG.MSI\x.rbf",
+            r"C:\Windows.old\Windows\System32\x.dll",
+            r"C:\Boot\BCD",
+        ] {
+            assert_eq!(lock(p, Why::Duplicate), Some(Lock::SystemFolder), "{p}");
+            assert_eq!(lock(p, Why::Leftover), Some(Lock::SystemFolder), "{p}");
+        }
+        // the same names deeper down are ordinary folders
+        assert_eq!(lock(r"D:\Photos\Recovery\a.jpg", Why::Duplicate), None);
+        assert_eq!(lock(r"D:\Photos\Boot\a.jpg", Why::Duplicate), None);
     }
 
     #[test]

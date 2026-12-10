@@ -8,13 +8,18 @@ export function formatSize(bytes: number): string {
     v /= 1024;
     u++;
   }
-  const text = u > 0 && v < 10 ? v.toFixed(1).replace(/\.0$/, "") : String(Math.round(v));
-  return `${text} ${UNITS[u]}`;
+  const show = (x: number) => (u > 0 && x < 10 ? x.toFixed(1).replace(/\.0$/, "") : String(Math.round(x)));
+  // 1023.6 KB rounds to 1024: that is 1 MB
+  if (Number(show(v)) >= 1024 && u < UNITS.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${show(v)} ${UNITS[u]}`;
 }
 
 export function formatCount(n: number): string {
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${trim(n / 1000)}k`;
+  if (Math.round(n / 1000) < 1000) return `${trim(n / 1000)}k`; // 999.6k is 1M, not "1000k"
   return `${trim(n / 1_000_000)}M`;
 }
 
@@ -28,6 +33,7 @@ export const formatInt = (n: number): string => n.toLocaleString("en-US");
 export const toMs = (ts: number): number => ts;
 
 export function formatRelative(ts: number, now: number = Date.now()): string {
+  if (!Number.isFinite(ts)) return "—";
   const s = Math.max(0, Math.round((now - toMs(ts)) / 1000));
   if (s < 45) return "just now";
   const m = Math.round(s / 60);
@@ -44,6 +50,7 @@ export function formatRelative(ts: number, now: number = Date.now()): string {
 
 /** Relative for < 7 days, locale date otherwise. */
 export function formatModified(ts: number, now: number = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "—"; // no date known: not 1 Jan 1970
   const ms = toMs(ts);
   if (now - ms < 7 * 86_400_000 && now - ms >= 0) return formatRelative(ts, now);
   return new Date(ms).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

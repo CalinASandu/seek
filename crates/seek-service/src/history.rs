@@ -90,7 +90,7 @@ impl HistoryStore {
         }
         {
             let mut due = self.fill_due.lock().unwrap();
-            if !force && due.get(&id).is_some_and(|&t| now < t) {
+            if !force && due.get(&id).is_some_and(|&t| now < t && t <= now + FILL_EVERY_MS) {
                 return;
             }
             due.insert(id, now + FILL_EVERY_MS);
@@ -120,7 +120,8 @@ impl HistoryStore {
             self.snapped.lock().unwrap().insert(id, last);
             last
         });
-        day < now.div_euclid(DAY_MS)
+        // a snapshot dated later was taken while the clock was ahead: it must not hold today's back
+        day != now.div_euclid(DAY_MS)
     }
 
     pub fn record_folders(&self, id: DeviceId, folders: Vec<(String, u64)>, now: i64) {
@@ -592,6 +593,20 @@ mod tests {
         }
         let days: Vec<i64> = store.read(id).folders.iter().map(|s| s.day_ms / DAY_MS).collect();
         assert_eq!(days, [10, 11, 900]);
+    }
+
+    #[test]
+    fn a_clock_set_ahead_and_back_in_a_running_service_does_not_stop_sampling() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let store = HistoryStore::new(dir.path());
+        // the clock was a year ahead for one tick, then corrected, with the service running throughout
+        store.record_fill(id, 1000, 500, 1000 * DAY_MS, false);
+        store.record_folders(id, vec![], 1000 * DAY_MS);
+        let today = 635 * DAY_MS + 100 * H;
+        store.record_fill(id, 1000, 100, today, false);
+        assert!(store.read(id).fill.iter().any(|s| s.time_ms == today), "today's fill sample is taken");
+        assert!(store.snapshot_due(id, today), "today's folder snapshot is due");
     }
 
     #[test]

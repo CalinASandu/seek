@@ -49,7 +49,8 @@ export function Mover(props: {
     let live = true;
     // a day's precision is plenty for an open range, and it lets the answer be reused while the view stays open
     const start = to === undefined ? Math.floor(from / DAY) * DAY : from;
-    const key = `${deviceId}|${path}|${start}|${to ?? ""}`;
+    // `delta` is in the key: when files left the folder its number changes and the answer from before is stale
+    const key = `${deviceId}|${path}|${start}|${to ?? ""}|${delta}`;
     let p = insideCache.get(key);
     if (!p) {
       p = api.historyInside(deviceId, path, start, to).catch(() => {
@@ -62,7 +63,7 @@ export function Mover(props: {
     return () => {
       live = false;
     };
-  }, [open, api, deviceId, path, from, to]);
+  }, [open, api, deviceId, path, from, to, delta]);
 
   const value = (
     <span className={`ov-row-val ${grew ? "ov-up" : "ov-down"}`}>

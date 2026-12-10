@@ -361,9 +361,12 @@ impl DriveHistory {
         let cutoff = now_ms - DENSE_DAYS * DAY_MS;
         thin(&mut self.fill, |s| s.time_ms, cutoff, 1);
         thin(&mut self.folders, |s| s.day_ms, cutoff, WEEK_DAYS);
-        self.gone.sort_by_key(|g| g.seen_ms);
+        // Over the limit, files dated after `now_ms` (written while the clock was ahead) go first, so they cannot
+        // push out the real ones.
+        self.gone.sort_by_key(|g| (g.seen_ms <= now_ms, g.seen_ms));
         let extra = self.gone.len().saturating_sub(GONE_KEEP);
         self.gone.drain(..extra);
+        self.gone.sort_by_key(|g| g.seen_ms);
     }
 }
 
@@ -675,5 +678,23 @@ mod tests {
         let j = serde_json::to_string(&h).unwrap();
         assert!(j.contains("\"timeMs\":1") && j.contains("\"version\":1"));
         assert_eq!(serde_json::from_str::<DriveHistory>(&j).unwrap(), h);
+    }
+
+    #[test]
+    fn prune_does_not_let_future_gone_files_push_out_real_ones() {
+        // the clock was once set ahead: files seen then are dated after `now`
+        let now = 1_000 * DAY_MS;
+        let mut h = DriveHistory::default();
+        for i in 0..GONE_KEEP as i64 {
+            h.add_gone(GoneFile { path: format!("future{i}"), size: 1, seen_ms: now + (i + 1) * DAY_MS });
+        }
+        for i in 0..5 {
+            h.add_gone(GoneFile { path: format!("real{i}"), size: 1, seen_ms: now - (i + 1) * DAY_MS });
+        }
+        h.prune(now);
+        assert_eq!(h.gone.len(), GONE_KEEP);
+        h.hide_future(now);
+        assert_eq!(h.gone.len(), 5, "the real ones are all still there");
+        assert!(h.gone.windows(2).all(|w| w[0].seen_ms <= w[1].seen_ms));
     }
 }

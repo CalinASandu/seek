@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Lock, Shield } from "lucide-react";
-import { splitTail } from "../../lib/clean";
+import { cutAt, splitTail } from "../../lib/clean";
 
 /** A path cut in the middle: the start gives way, the name stays. The whole path is on hover. */
 export function MidPath({ path, className = "" }: { path: string; className?: string }) {
@@ -18,10 +18,11 @@ export function MidName({ name, className = "" }: { name: string; className?: st
   const dot = name.lastIndexOf(".");
   const keep = dot > 0 ? Math.min(name.length - dot + 5, 14) : 6;
   if (name.length <= keep + 8) return <span className={className}>{name}</span>;
+  const cut = cutAt(name, name.length - keep);
   return (
     <span className={`mid ${className}`} title={name}>
-      <span className="mid-head">{name.slice(0, name.length - keep)}</span>
-      <span className="mid-tail">{name.slice(name.length - keep)}</span>
+      <span className="mid-head">{name.slice(0, cut)}</span>
+      <span className="mid-tail">{name.slice(cut)}</span>
     </span>
   );
 }

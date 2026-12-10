@@ -94,10 +94,12 @@ export interface Segment {
 
 export function segmentName(name: string, terms: string[]): Segment[] {
   if (terms.length === 0) return [{ text: name, hit: false }];
-  const lower = name.toLowerCase();
+  // the same length as `name`, so a match found here sits at the same place there ("İ" lower-cases to two units)
+  const fold = (s: string) => s.replace(/[^]/gu, (ch) => (ch.toLowerCase().length === ch.length ? ch.toLowerCase() : ch));
+  const lower = fold(name);
   const marks = new Uint8Array(name.length);
   for (const t of terms) {
-    const needle = t.toLowerCase();
+    const needle = fold(t);
     if (!needle) continue;
     let from = 0;
     for (;;) {

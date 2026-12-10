@@ -65,12 +65,13 @@ export interface Flow {
   rebuilt: boolean;
 }
 
-function bucketStart(t: number, bucket: "day" | "week" | "month"): number {
+/** Local midnight of the day / Monday / first of the month `t` falls in (by the calendar, so a 23 or 25 hour day is still one day). */
+export function bucketStart(t: number, bucket: "day" | "week" | "month"): number {
   const d = new Date(t);
   if (bucket === "month") return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   // weeks start on Monday
-  return bucket === "day" ? day : day - ((d.getDay() + 6) % 7) * DAY;
+  const back = bucket === "day" ? 0 : (d.getDay() + 6) % 7;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime();
 }
 
 /** What went onto and off a drive per day / week / month, from each step of its line. */
@@ -89,8 +90,12 @@ export function flows(points: Point[], from: number, bucket: "day" | "week" | "m
     if (b.rebuilt && bucket !== "month" && dayBytes > 0) {
       for (const [t, v] of days) slices.push([t, (d * v) / dayBytes]);
     } else if (b.rebuilt && bucket !== "month" && b.t - a.t > DAY) {
-      const step = bucket === "day" ? DAY : 7 * DAY;
-      for (let t = a.t; t < b.t; t += step) slices.push([t, (d * (Math.min(b.t, t + step) - t)) / (b.t - a.t)]);
+      // by the calendar, not in steps of 24 h: on a 23 or 25 hour day a step lands in the wrong bucket
+      for (let t = a.t; t < b.t; ) {
+        const next = Math.min(b.t, bucketEnd(bucketStart(t, bucket), bucket));
+        slices.push([t, (d * (next - t)) / (b.t - a.t)]);
+        t = next;
+      }
     } else slices.push([b.t, d]);
     for (const [t, v] of slices) {
       if (t < from) continue;

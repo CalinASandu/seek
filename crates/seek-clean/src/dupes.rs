@@ -336,7 +336,7 @@ fn prepare(input: Vec<SizeBatch>, ctx: &Ctx) -> Vec<Prepared> {
     let mut drives = HashMap::new();
     let mut out = Vec::new();
     for batch in merged {
-        let mut files = Vec::new();
+        let mut files: Vec<(Cand, Option<(u32, u64)>)> = Vec::new();
         for f in batch.files {
             if ctx.cancelled() {
                 return out;
@@ -350,9 +350,24 @@ fn prepare(input: Vec<SizeBatch>, ctx: &Ctx) -> Vec<Prepared> {
             if st.is_dir || st.reparse || st.cloud || st.size != batch.size {
                 continue;
             }
-            // Hard links are refused when the file is opened (see `handle_ok`), where the link count is read.
-            files.push(Cand { path: f.path, canon: c, device_id: f.device_id, modified_ms: st.modified_ms, drive });
+            let id = ctx.facts.file_id(&f.path);
+            files.push((Cand { path: f.path, canon: c, device_id: f.device_id, modified_ms: st.modified_ms, drive }, id));
         }
+        // One file under several names is no set of copies. The same path listed twice is one file;
+        // different names for it (hard links) are none, also for a file whose hashes are remembered
+        // and so is never opened, where `handle_ok` would count the links.
+        let mut names: HashMap<(u32, u64), HashSet<String>> = HashMap::new();
+        for (c, id) in &files {
+            if let Some(id) = id {
+                names.entry(*id).or_default().insert(c.canon.clone());
+            }
+        }
+        let mut seen = HashSet::new();
+        let files: Vec<Cand> = files
+            .into_iter()
+            .filter(|(_, id)| id.is_none_or(|i| names[&i].len() == 1 && seen.insert(i)))
+            .map(|(c, _)| c)
+            .collect();
         if files.len() >= 2 {
             out.push(Prepared { size: batch.size, files });
         }
@@ -1577,6 +1592,37 @@ mod tests {
         assert_eq!(groups(&events).len(), 1, "read again, not believed");
         let now = modified_on_disk(&a);
         assert_eq!(memory.get(&canon(&a), 2 * MB as u64, now).map(|k| k.full), Some(blake3::hash(&bytes)));
+    }
+
+    fn set_modified(p: &Path, t: std::time::SystemTime) {
+        File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn a_hard_link_made_after_the_scan_is_not_a_copy_even_when_both_names_are_remembered() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = data(2 * MB, 5);
+        let (a, b) = (write(d.path(), "a.bin", &bytes), write(d.path(), "b.bin", &bytes));
+        let when = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for p in [&a, &b] {
+            set_modified(p, when); // copies that kept their times (a backup tool does this)
+        }
+        let (mut memory, slow) = (Remembered::default(), AtomicBool::new(false));
+        assert_eq!(groups(&scan_with(vec![batch(2 * MB, &[&a, &b])], &mut memory, &slow, |_| {})).len(), 1);
+        // Later, b is replaced by a second name for a's data: same size, same time, both remembered.
+        std::fs::remove_file(&b).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let events = scan_with(vec![batch(2 * MB, &[&a, &b])], &mut memory, &slow, |_| {});
+        assert!(groups(&events).is_empty(), "two names for one file free nothing: {:?}", groups(&events));
+    }
+
+    #[test]
+    fn one_file_listed_under_two_spellings_is_not_a_group() {
+        let d = tempfile::tempdir().unwrap();
+        let a = write(d.path(), "Report.bin", &data(2 * MB, 6));
+        let again = PathBuf::from(a.to_string_lossy().to_uppercase());
+        let events = run(vec![batch(2 * MB, &[&a, &again])], &Fake::default());
+        assert!(groups(&events).is_empty(), "one file is not its own copy: {:?}", groups(&events));
     }
 
     #[test]

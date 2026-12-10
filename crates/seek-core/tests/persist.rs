@@ -203,3 +203,33 @@ fn body_larger_than_the_limit_is_refused() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+/// A drive with millions of files unpacks to more than `MAX_INDEX_PLAIN` (about 100 bytes a row). The cap guards
+/// copies that arrive from other PCs; the PC's own saved index must still load, or it is rescanned on every start.
+#[test]
+#[ignore = "unpacks about 520 MB"]
+fn own_saved_index_bigger_than_the_copy_limit_still_loads() {
+    use std::io::Write;
+    let mut head = hdr();
+    head.rows = 0;
+    let json = serde_json::to_vec(&head).unwrap();
+    let mut file = Vec::new();
+    file.extend_from_slice(INDEX_MAGIC);
+    file.extend_from_slice(&INDEX_FORMAT_VERSION.to_le_bytes());
+    file.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    file.extend_from_slice(&json);
+    let mut enc = zstd::Encoder::new(file, 1).unwrap();
+    let zeros = vec![0u8; 1 << 20];
+    for _ in 0..(MAX_INDEX_PLAIN >> 20) + 8 {
+        enc.write_all(&zeros).unwrap();
+    }
+    let file = enc.finish().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.seekidx");
+    std::fs::write(&path, &file).unwrap();
+    // the body is not a real index (zeros), but it must be read in full and fail on its content, not its size
+    match load_index(&path) {
+        Err(Error::Format(m)) => assert!(!m.contains("larger than"), "{m}"),
+        other => panic!("unexpected: {:?}", other.map(|(h, _)| h)),
+    }
+}

@@ -41,6 +41,12 @@ fn cursor_of(h: &IndexHeader) -> Option<Cursor> {
     h.sync_cursor.map(|(generation, seq)| Cursor { generation, seq })
 }
 
+/// A read that failed for a reason other than the file being damaged (sharing violation, access denied).
+pub(crate) fn is_transient(e: &seek_core::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    matches!(e, seek_core::Error::Io(io) if !matches!(io.kind(), UnexpectedEof | InvalidData))
+}
+
 impl State {
     /// Whether the device has an index, in memory or parked.
     pub fn has_index(&self, id: DeviceId) -> bool {
@@ -131,6 +137,11 @@ impl State {
                 Ok((head, ix)) => {
                     self.finish_load(id, head, ix, p);
                     *self.usage.lock().unwrap().loads.entry(id).or_default() += 1;
+                }
+                Err(e) if is_transient(&e) => {
+                    // locked by another program for now: the file is fine, so ask again next time
+                    tracing::warn!("index of {id} cannot be read right now ({e}); will retry");
+                    parked.insert(id, p);
                 }
                 Err(e) => self.load_failed(id, e),
             }
@@ -427,6 +438,35 @@ mod tests {
         assert!(!state.has_index(id));
         assert!(state.needs_rescan.lock().unwrap().contains(&id));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_index_locked_while_the_service_starts_is_not_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, id) = device(dir.path());
+        let path = state.index_path(id);
+        drop(state);
+        // another program holds the file: deleting is allowed, reading is not
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(4).open(&path).unwrap();
+        drop(open(dir.path()));
+        drop(lock);
+        assert!(path.exists(), "the only index of a drive that may be offline");
+    }
+
+    #[test]
+    fn a_file_that_is_only_locked_for_a_moment_is_not_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, id) = device(dir.path());
+        state.park_idle(Duration::ZERO);
+        let path = state.index_path(id);
+        // another program (a virus scanner, a backup) holds the file exclusively
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(state.snapshot("test").is_empty(), "not readable right now");
+        drop(lock);
+        assert!(path.exists(), "the index of a drive that may be offline must survive");
+        assert_eq!(state.snapshot("test").len(), 1, "and loads when asked again");
     }
 
     #[test]

@@ -157,6 +157,10 @@ impl<R: AsyncRead + Unpin> SecureReader<R> {
 
 impl<W: AsyncWrite + Unpin> SecureWriter<W> {
     pub async fn send(&mut self, f: &Frame) -> Result<(), Error> {
+        // the peer refuses it anyway; past 4 GiB the length would wrap and the stream would be garbage
+        if f.len() > MAX_FRAME {
+            return Err(Error::Protocol(format!("frame of {} bytes is too large to send", f.len())));
+        }
         let mut plain = Vec::with_capacity(4 + f.len());
         plain.extend_from_slice(&(f.len() as u32).to_le_bytes());
         plain.extend_from_slice(&(f.json.len() as u32).to_le_bytes());
@@ -302,6 +306,13 @@ mod tests {
         // the reader gives up after the first chunk, so the sender may stay blocked: don't await it
         tokio::spawn(async move { wa.send(&Frame::new(&1u8, vec![0; 200_000])).await });
         assert!(matches!(rb.recv().await, Err(Error::Protocol(m)) if m.contains("too large")));
+    }
+
+    #[tokio::test]
+    async fn writer_refuses_a_frame_the_reader_would_refuse() {
+        let (mut wa, _rb) = pair_of_peers().await;
+        let f = Frame::new(&1u8, vec![0; MAX_FRAME]);
+        assert!(matches!(wa.send(&f).await, Err(Error::Protocol(m)) if m.contains("too large")));
     }
 
     #[tokio::test]

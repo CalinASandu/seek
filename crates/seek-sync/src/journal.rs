@@ -172,9 +172,11 @@ impl DeviceJournal {
             }
             rec.resize(n, 0);
             r.read_exact(&mut rec)?;
-            let Ok((seq, _)) = postcard::from_bytes::<(u64, Vec<Change>)>(&rec) else { break };
+            // damage in the middle (not a torn tail) loses batches whose numbers the next ones would reuse:
+            // a copy at one of those numbers would look up to date, so the history starts over
+            let Ok((seq, _)) = postcard::from_bytes::<(u64, Vec<Change>)>(&rec) else { return Ok(None) };
             if self.last_seq != 0 && seq != self.last_seq + 1 {
-                break;
+                return Ok(None);
             }
             self.last_seq = seq;
             self.push(seq, Stored::File(pos + 4), n + 4);
@@ -527,5 +529,32 @@ mod tests {
         assert_eq!(j.cursor().seq, 0);
         let again = DeviceJournal::open(p, JOURNAL_MAX_BYTES);
         assert_eq!(again.cursor(), j.cursor());
+    }
+
+    #[test]
+    fn damage_in_the_middle_starts_a_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.log");
+        let mut j = DeviceJournal::open(p.clone(), JOURNAL_MAX_BYTES);
+        let start = j.cursor();
+        for i in 1..=3 {
+            j.record(&ch(i));
+        }
+        drop(j);
+        // wreck the 2nd record's body, keeping its length
+        let mut b = std::fs::read(&p).unwrap();
+        let n1 = u32::from_le_bytes(b[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()) as usize;
+        let at = HEADER_LEN + 4 + n1 + 4;
+        b[at..at + 4].fill(0xFF);
+        std::fs::write(&p, b).unwrap();
+        // records 2 and 3 are lost; new batches reuse those numbers with other content, so a copy that
+        // had seq 3 of the old history must get a full copy, not a delta or "up to date"
+        let mut j = DeviceJournal::open(p, JOURNAL_MAX_BYTES);
+        let old = Cursor { seq: 3, ..start };
+        for i in [10, 20, 30] {
+            j.record(&ch(i));
+        }
+        assert_eq!(j.cursor().seq, 3);
+        assert_eq!(j.since(&old), Since::Full);
     }
 }
