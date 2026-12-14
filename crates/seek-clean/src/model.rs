@@ -15,6 +15,11 @@ pub enum Why {
     StaleData,
     /// A file the user ticked in a day of the Overview. Judged like a duplicate copy.
     Picked,
+    /// Clutter that builds up by itself (a catalog kind) or a folder that looks like a cache.
+    /// Inside a `needs_admin` catalog folder it is deleted for good; anywhere else it is recycled.
+    Clutter,
+    /// A big download or file the user may have forgotten. Judged like a duplicate copy.
+    Forgotten,
 }
 
 /// Why an item cannot be removed. `NoRecycleBin`, `BinFull`, `PathTooLong`, `UnsupportedPath` and
@@ -96,6 +101,9 @@ pub enum Candidate {
     /// A file on a linked PC. Always refused, kept here so the rule has one place.
     #[serde(rename_all = "camelCase")]
     LinkedPc { path: String },
+    /// A Smart suggestions item (`Clutter` or `Forgotten`): a file or, for `Clutter`, a folder.
+    #[serde(rename_all = "camelCase")]
+    Item { path: PathBuf, why: Why, is_dir: bool, level: Option<Level>, reasons: Vec<Reason> },
 }
 
 /// One reviewed item: what the review sheet shows and what a commit compares the disk with. The
@@ -134,7 +142,16 @@ pub struct Prepared {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Outcome {
     Moved { bin_path: String },
+    /// Deleted for good, not to the Recycle Bin: only Windows-level clutter, after one UAC prompt.
+    Deleted,
     Left { reason: String },
+}
+
+impl Outcome {
+    /// Gone from where it was: moved to the Recycle Bin or deleted for good.
+    pub fn removed(&self) -> bool {
+        matches!(self, Outcome::Moved { .. } | Outcome::Deleted)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

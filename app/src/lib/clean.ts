@@ -1,4 +1,4 @@
-import type { DupCopy, DupGroup, LeftoverRow, Level, Lock } from "../api/types";
+import type { DupCopy, DupGroup, HistoryEntry, LeftoverRow, Level, Lock, Suggestions } from "../api/types";
 
 /** The level, always written out; colour and the bars only repeat it. */
 export const LEVEL_TEXT: Record<Level, string> = {
@@ -6,6 +6,14 @@ export const LEVEL_TEXT: Record<Level, string> = {
   likely: "Likely left over",
   notSure: "Not sure",
   probablyInUse: "Probably still in use",
+};
+
+/** The same levels for a suggestion: how likely nothing needs it. */
+export const UNNEEDED_TEXT: Record<Level, string> = {
+  veryLikely: "Very likely not needed",
+  likely: "Likely not needed",
+  notSure: "Not sure",
+  probablyInUse: "Probably still used",
 };
 
 /**
@@ -106,7 +114,33 @@ export const WHY_VERB: Record<string, string> = {
   uninstall: "Left after uninstall",
   staleData: "Seek's old data",
   picked: "Picked in Overview",
+  clutter: "Builds up by itself",
+  forgotten: "You may have forgotten",
 };
+
+/** What auto-clean removed since `fromMs` (counted when it was moved), and how much of it is still in the
+ *  Recycle Bin. Mirrors `autoclean::cleaned_since`. */
+export function autoCleaned(entries: HistoryEntry[], fromMs: number): { cleaned: number; inBin: number } {
+  let cleaned = 0;
+  let inBin = 0;
+  for (const e of entries) {
+    if (!e.run || e.timeMs < fromMs || !e.binPath || e.putBackMs) continue;
+    cleaned += e.size;
+    if (!e.deleted) inBin += e.size;
+  }
+  return { cleaned, inBin };
+}
+
+/** What Seek suggests freeing, in bytes: the one total the Suggestions tab and the Overview card share. Rows
+ *  probably still in use are not counted. */
+export function suggestionsTotal(s: Suggestions): number {
+  return freeableSize([...s.creep, ...s.detected, ...s.forgotten, ...s.games]);
+}
+
+/** What rows add up to in every suggestion total: rows probably still in use don't count. */
+export function freeableSize(rows: { size: number; level?: Level }[]): number {
+  return rows.reduce((a, r) => (r.level === "probablyInUse" ? a : a + r.size), 0);
+}
 
 /** The groups a tab shows: at least one copy can really be removed, and (if a drive is picked) one copy is on it. */
 export function visibleGroups(groups: DupGroup[], deviceId: string | null, protectedPaths: readonly string[]): DupGroup[] {

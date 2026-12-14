@@ -2,8 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { History, Zap } from "lucide-react";
 import { useApi } from "../../api/context";
 import type { AppRow, PrepareRequest } from "../../api/types";
-import { useCleanup, type CleanController } from "../../hooks/useCleanup";
-import { groupFreeable, likelyLeftovers, visibleGroups } from "../../lib/clean";
+import type { CleanController } from "../../hooks/useCleanup";
+import { groupFreeable, likelyLeftovers, suggestionsTotal, visibleGroups } from "../../lib/clean";
 import { formatSize, pluralize } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Segmented, type SegmentedItem } from "../Segmented";
@@ -14,12 +14,14 @@ import { MidPath } from "./parts";
 import { RemovedSheet } from "./RemovedSheet";
 import { RowActionsProvider, type RowActions } from "./rowMenu";
 import { ReviewSheet } from "./ReviewSheet";
+import { SuggestionsTab } from "./SuggestionsTab";
 import { UninstallSheet } from "./UninstallSheet";
 
 const ERROR_TOAST_MS = 5000;
 
-export type CleanTab = "duplicates" | "leftovers" | "apps";
+export type CleanTab = "suggestions" | "duplicates" | "leftovers" | "apps";
 const TABS: SegmentedItem<CleanTab>[] = [
+  { id: "suggestions", label: "Suggestions" },
   { id: "duplicates", label: "Duplicates" },
   { id: "leftovers", label: "Leftovers" },
   { id: "apps", label: "Apps" },
@@ -51,17 +53,18 @@ interface Props {
   notify: (message: string, ms?: number) => void;
   /** A tab to show, asked for by another view; a new object each time it is asked. */
   openTab?: { tab: CleanTab };
+  /** Made by App, so the Overview reads the same suggestions. */
+  ctl: CleanController;
 }
 
-export const CleanView = memo(function CleanView({ active, deviceId, deviceName, scanDeviceIds, protectedPaths, onProtect, onUnprotect, notify, openTab }: Props) {
+export const CleanView = memo(function CleanView({ active, deviceId, deviceName, scanDeviceIds, protectedPaths, onProtect, onUnprotect, notify, openTab, ctl }: Props) {
   const api = useApi();
-  const ctl = useCleanup(api, active);
-  const [tab, setTab] = useState<CleanTab>(openTab?.tab ?? "duplicates");
+  const [tab, setTab] = useState<CleanTab>(openTab?.tab ?? "suggestions");
   // Another view asked for a tab (the Overview's Free up space rows).
   useEffect(() => {
     if (openTab) setTab(openTab.tab);
   }, [openTab]);
-  const [seen, setSeen] = useState<Record<CleanTab, boolean>>({ duplicates: true, leftovers: false, apps: false });
+  const [seen, setSeen] = useState<Record<CleanTab, boolean>>({ suggestions: false, duplicates: true, leftovers: false, apps: false });
   const [sheet, setSheet] = useState<SheetSpec | null>(null);
   const [removedOpen, setRemovedOpen] = useState(false);
   const [uninstalling, setUninstalling] = useState<AppRow | null>(null);
@@ -87,6 +90,7 @@ export const CleanView = memo(function CleanView({ active, deviceId, deviceName,
   useEffect(() => {
     if (!active) return;
     setSeen((s) => (s[tab] ? s : { ...s, [tab]: true }));
+    if (tab === "suggestions" && ctl.sugg.get().status === "idle") ctl.loadSuggestions();
     if (tab === "leftovers" && ctl.leftovers.get().status === "idle") ctl.loadLeftovers();
     if (tab === "apps" && ctl.apps.get().status === "idle") ctl.loadApps();
   }, [active, tab, ctl]);
@@ -126,12 +130,18 @@ export const CleanView = memo(function CleanView({ active, deviceId, deviceName,
               Recently removed
             </button>
           </div>
+          {tab === "suggestions" && <SuggestionsHead ctl={ctl} onScan={() => ctl.loadSuggestions()} />}
           {tab === "duplicates" && <DuplicatesHead ctl={ctl} deviceId={deviceId} deviceName={deviceName} onScan={scan} />}
           {tab === "leftovers" && <LeftoversHead ctl={ctl} onScan={() => ctl.loadLeftovers()} />}
           {tab === "apps" && <AppsHead ctl={ctl} onScan={() => ctl.loadApps()} />}
         </header>
 
         <div className="clean-body" ref={body}>
+          {seen.suggestions && (
+            <div className="clean-panel" hidden={tab !== "suggestions"}>
+              <SuggestionsTab ctl={ctl} onReview={openSheet} onUninstall={setUninstalling} notify={notify} />
+            </div>
+          )}
           <div className="clean-panel" hidden={tab !== "duplicates"}>
             <DuplicatesTab ctl={ctl} deviceId={deviceId} deviceName={deviceName} onReview={openSheet} />
           </div>
@@ -303,6 +313,34 @@ function DuplicatesHead({ ctl, deviceId, deviceName, onScan }: { ctl: CleanContr
       ) : (
         <IdleLine />
       )}
+    </>
+  );
+}
+
+function SuggestionsHead({ ctl, onScan }: { ctl: CleanController; onScan: () => void }) {
+  const status = useStore(ctl.sugg, (s) => s.status);
+  const data = useStore(ctl.sugg, (s) => s.data);
+  const loading = status === "loading";
+  const total = useMemo(() => (data ? suggestionsTotal(data) : 0), [data]);
+  const first = !data;
+  return (
+    <>
+      <Hero
+        figure={first || total === 0 ? "Suggestions" : formatSize(total)}
+        caption={
+          status === "error" && first
+            ? "Couldn't look for suggestions."
+            : first
+              ? "What fills your drives without you knowing."
+              : total === 0
+                ? "Nothing to free right now"
+                : "you can free · nothing goes until you review it"
+        }
+        action={first ? "Scan" : "Rescan"}
+        disabled={loading}
+        onAction={onScan}
+      />
+      {loading ? <ScanLine fraction={null} text="Looking through Seek's index…" /> : <IdleLine />}
     </>
   );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import type { AppRow, DupCopy, DupGroup, DupScanState, LeftoverRow, OtherPcMatch, SeekApi } from "../api/types";
+import type { AppRow, AutoSettings, DupCopy, DupGroup, DupScanState, LeftoverRow, OtherPcMatch, SeekApi, Suggestions } from "../api/types";
 import { groupFreeable, isProtectedPath, lockOf, normPath } from "../lib/clean";
 import { errText } from "../lib/pcs";
 import { createStore, type Store } from "../lib/store";
@@ -25,6 +25,12 @@ export interface ListState<T> {
   error: string | null;
 }
 
+export interface SuggState {
+  status: LoadStatus;
+  data: Suggestions | null;
+  error: string | null;
+}
+
 const NONE: ReadonlySet<string> = new Set();
 const NO_PROTECTED: readonly string[] = [];
 const NO_LEAVING: ReadonlyMap<string, number> = new Map();
@@ -41,6 +47,9 @@ export interface CleanController {
   leftovers: Store<ListState<LeftoverRow>>;
   leftTicks: Store<ReadonlySet<string>>;
   apps: Store<ListState<AppRow>>;
+  /** The Suggestions tab: what can be freed, and auto-clean's switches (null until read). */
+  sugg: Store<SuggState>;
+  auto: Store<AutoSettings | null>;
   /** Rows on their way out: key → place in the stagger. */
   leaving: Store<ReadonlyMap<string, number>>;
   protect: Store<readonly string[]>;
@@ -55,6 +64,9 @@ export interface CleanController {
   scanCancel(): void;
   loadLeftovers(): void;
   loadApps(): void;
+  loadSuggestions(): void;
+  /** Saves auto-clean's switches; the store shows what was saved. Rejects with the reason it couldn't be. */
+  setAuto(kinds: string[], emptyAfterDays: number): Promise<void>;
   setProtected(list: readonly string[]): void;
   toggleCopy(group: DupGroup, path: string): void;
   applySuggestions(groups: DupGroup[]): void;
@@ -95,6 +107,8 @@ export function createCleanController(api: SeekApi): CleanController {
   const leftovers = createStore<ListState<LeftoverRow>>({ status: "idle", rows: [], error: null });
   const leftTicks = createStore<ReadonlySet<string>>(NONE);
   const apps = createStore<ListState<AppRow>>({ status: "idle", rows: [], error: null });
+  const sugg = createStore<SuggState>({ status: "idle", data: null, error: null });
+  const auto = createStore<AutoSettings | null>(null);
   const leaving = createStore<ReadonlyMap<string, number>>(NO_LEAVING);
   const protect = createStore<readonly string[]>(NO_PROTECTED);
   const fresh = new Map<number, number>();
@@ -294,6 +308,8 @@ export function createCleanController(api: SeekApi): CleanController {
     leftovers,
     leftTicks,
     apps,
+    sugg,
+    auto,
     leaving,
     protect,
     fresh,
@@ -374,6 +390,22 @@ export function createCleanController(api: SeekApi): CleanController {
         (rows) => apps.set({ status: "ready", rows, error: null }),
         (e: unknown) => apps.set((cur) => ({ ...cur, status: "error", error: errText(e) })),
       );
+    },
+
+    loadSuggestions() {
+      if (sugg.get().status === "loading") return;
+      sugg.set((cur) => ({ ...cur, status: "loading", error: null }));
+      api.cleanSuggestions().then(
+        (data) => sugg.set({ status: "ready", data, error: null }),
+        (e: unknown) => sugg.set((cur) => ({ ...cur, status: "error", error: errText(e) })),
+      );
+      api.autocleanGet().then(
+        (a) => auto.set(a),
+        () => {},
+      );
+    },
+    async setAuto(kinds, emptyAfterDays) {
+      auto.set(await api.autocleanSet(kinds, emptyAfterDays));
     },
 
     setProtected(list) {

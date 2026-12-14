@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Level, Reason } from "../../api/types";
-import { LEVEL_BARS, LEVEL_TEXT } from "../../lib/clean";
+import { LEVEL_BARS, LEVEL_TEXT, UNNEEDED_TEXT } from "../../lib/clean";
 
 const sign = (n: number) => (n > 0 ? `+${n}` : `−${Math.abs(n)}`);
 
@@ -21,7 +21,9 @@ export function ReasonList({ reasons, label = "Why Seek thinks so" }: { reasons:
 }
 
 /** Four bars and the level written out. Hovering it lists the reasons; it never ticks anything. */
-export function ConfidenceMeter({ level, reasons, quiet = false }: { level: Level; reasons: Reason[]; quiet?: boolean }) {
+/** `suggestion`: worded as whether anything needs it (Suggestions), not whether it is left over. */
+export function ConfidenceMeter({ level, reasons, quiet = false, suggestion = false }: { level: Level; reasons: Reason[]; quiet?: boolean; suggestion?: boolean }) {
+  const text = (suggestion ? UNNEEDED_TEXT : LEVEL_TEXT)[level];
   const ref = useRef<HTMLSpanElement>(null);
   const [tip, setTip] = useState<{ x: number; y: number } | null>(null);
   const show = () => {
@@ -44,11 +46,11 @@ export function ConfidenceMeter({ level, reasons, quiet = false }: { level: Leve
           <i key={i} className={i < filled ? "is-on" : ""} />
         ))}
       </span>
-      <span className="meter-label">{LEVEL_TEXT[level]}</span>
+      <span className="meter-label">{text}</span>
       {tip && !quiet &&
         createPortal(
           <span className="meter-tip" role="tooltip" style={{ left: tip.x, top: tip.y }}>
-            <span className="meter-tip-title">{LEVEL_TEXT[level]}</span>
+            <span className="meter-tip-title">{text}</span>
             <ReasonList reasons={reasons} label="Reasons" />
           </span>,
           document.body,

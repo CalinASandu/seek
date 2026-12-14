@@ -1377,6 +1377,50 @@ async fn folder_facts_reports_totals_and_hides_other_users_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn suggest_requests_read_the_index_and_hide_other_users_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.vols.lock().unwrap().push(volume());
+    *fake.profiles.lock().unwrap() = vec![(ME.into(), r"T:\folder1".into()), ("S-1-5-21-bob".into(), r"T:\FOLDER2\".into())];
+    let svc = start(dir.path(), fake.clone()).await;
+    let mut c = connect(&svc.pipe).await;
+    wait_for(&mut c, "device scanned", scanned_online).await;
+
+    let paths: Vec<String> = [r"T:\folder1", r"T:\folder2", r"T:\nothing", r"D:\folder1"].iter().map(|p| p.to_string()).collect();
+    let children = match c.request(Request::SuggestChildren { paths }).await.unwrap() {
+        Response::SuggestChildren { children } => children,
+        other => panic!("expected SuggestChildren, got {other:?}"),
+    };
+    let one = children[0].as_ref().expect("folder1");
+    assert_eq!(one.len(), 99);
+    assert!(one.iter().all(|e| !e.is_dir && e.files == 1 && e.path.starts_with(r"T:\folder1\")), "{:?}", &one[..2]);
+    assert_eq!(&children[1..], &[None, None, None], "another user's, unknown, another drive");
+
+    let under = vec![r"T:\folder1".to_string(), r"T:\folder2".to_string()];
+    let files = |under: Vec<String>| Request::SuggestFiles { under, exts: vec![], min_size: 0, changed_before_ms: i64::MAX, limit: 3 };
+    let found = match c.request(files(under.clone())).await.unwrap() {
+        Response::SuggestFound { found } => found,
+        other => panic!("expected SuggestFound, got {other:?}"),
+    };
+    let sizes: Vec<u64> = found.iter().map(|e| e.size).collect();
+    assert_eq!(sizes, [1000, 990, 980], "largest first, only folder1's, at most the limit");
+
+    *fake.elevated.lock().unwrap() = true;
+    let mut admin = connect(&svc.pipe).await;
+    match admin.request(files(under)).await.unwrap() {
+        Response::SuggestFound { found } => assert_eq!(found.iter().map(|e| e.size).collect::<Vec<_>>(), [1000, 991, 990], "an admin sees bob's too"),
+        other => panic!("expected SuggestFound, got {other:?}"),
+    }
+    match admin.request(Request::SuggestFolders { under: vec![r"T:\folder2".into()], names: vec!["none".into()], min_size: 0 }).await.unwrap() {
+        Response::SuggestFound { found } => assert!(found.is_empty()),
+        other => panic!("expected SuggestFound, got {other:?}"),
+    }
+
+    let _ = svc.stop.send(true);
+    svc.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stale_data_knows_a_live_id_spelled_in_upper_case_or_braces() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());

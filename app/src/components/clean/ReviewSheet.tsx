@@ -67,6 +67,11 @@ function buildRows(items: ReviewItem[], open: ReadonlySet<number>, contents: Rea
 
 const plural = (n: number) => `${formatInt(n)} ${n === 1 ? "item" : "items"}`;
 
+/** Windows-level clutter skips the Recycle Bin: it is deleted for good after the one admin prompt. */
+export function deletedForGood(it: ReviewItem): boolean {
+  return it.why === "clutter" && it.needsAdmin;
+}
+
 export function ReviewSheet({ request, picked, contents, onProtect, onClose }: Props) {
   const api = useApi();
   const [phase, setPhase] = useState<"preparing" | "ready" | "failed" | "moving" | "done">("preparing");
@@ -130,13 +135,15 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     let n = 0;
     let bytes = 0;
     let admin = false;
+    let forGood = 0;
     for (const it of shown) {
       if (it.lock !== null || !ticked.has(it.id)) continue;
       n++;
       bytes += it.size;
       admin ||= it.needsAdmin;
+      if (deletedForGood(it)) forGood++;
     }
-    return { n, bytes, admin };
+    return { n, bytes, admin, forGood };
   }, [shown, ticked]);
 
   const toggle = (it: ReviewItem) => {
@@ -200,9 +207,10 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
   };
 
   const movedPaths = result ? result.items.filter((i) => i.outcome.kind === "moved").map((i) => i.path) : [];
+  const deletedPaths = result ? result.items.filter((i) => i.outcome.kind === "deleted").map((i) => i.path) : [];
   const close = () => {
     if (phase === "moving") return;
-    onClose(movedPaths.filter((p) => !restored.has(p)), result !== null);
+    onClose([...movedPaths.filter((p) => !restored.has(p)), ...deletedPaths], result !== null);
   };
 
   // When Recently removed could not record everything, Put back is offered only if the commit says some of
@@ -269,8 +277,8 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
 
   const title =
     phase === "done" && result
-      ? movedPaths.length > 0
-        ? `Moved ${plural(movedPaths.length)}, ${formatSize(result.movedBytes)}`
+      ? movedPaths.length + deletedPaths.length > 0
+        ? `${movedPaths.length > 0 ? "Moved" : "Deleted"} ${plural(movedPaths.length + deletedPaths.length)}, ${formatSize(result.movedBytes)}`
         : "Nothing was moved"
       : phase === "preparing"
         ? "Checking what you picked…"
@@ -278,11 +286,13 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
           ? "This couldn't go ahead"
           : stats.n === 0
             ? "Nothing to move"
-            : `Move ${plural(stats.n)} to the Recycle Bin?`;
+            : stats.forGood === stats.n
+              ? `Delete ${plural(stats.n)} for good?`
+              : `Move ${plural(stats.n)} to the Recycle Bin?`;
 
   const duplicates = request.kind === "duplicates";
   const left = result ? result.items.filter((i) => i.outcome.kind === "left") : [];
-  const buttonText = `Move ${plural(stats.n)}${stats.admin ? "… (asks for admin)" : ""}`;
+  const buttonText = `${stats.forGood === stats.n && stats.n > 0 ? "Delete" : "Move"} ${plural(stats.n)}${stats.admin ? "… (asks for admin)" : ""}`;
 
   const footer =
     phase === "done" ? (
@@ -325,7 +335,10 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
               ? `${plural(movedPaths.length)} ${movedPaths.length === 1 ? "is" : "are"} in the Recycle Bin. ${
                   !canPutBack ? "" : `You can put ${movedPaths.length === 1 ? "it" : "them"} back from there, or here.`
                 }`.trim()
-              : "Everything was left where it was."}
+              : deletedPaths.length > 0
+                ? ""
+                : "Everything was left where it was."}
+            {deletedPaths.length > 0 && ` ${plural(deletedPaths.length)} deleted for good.`}
           </p>
           {result.stoppedEarly && <p className="review-warn">Removal stopped early. {result.stoppedEarly}</p>}
           {result.historyError && (
@@ -370,7 +383,11 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
           <div className="review-meta">
             <span className="review-total tnum">{formatSize(stats.bytes)}</span>
             <span className="review-note">
-              They go to the Recycle Bin, so you can put them back.
+              {stats.forGood === 0
+                ? "They go to the Recycle Bin, so you can put them back."
+                : stats.forGood === stats.n
+                  ? "Deleted for good, not to the Recycle Bin. Windows makes these again when it needs them."
+                  : `They go to the Recycle Bin, so you can put them back. ${plural(stats.forGood)} marked admin ${stats.forGood === 1 ? "is" : "are"} deleted for good, not to the Recycle Bin.`}
               {duplicates && " One copy of each file stays."}
               {missing > 0 && ` ${plural(missing)} ${missing === 1 ? "is" : "are"} no longer there and left out.`}
             </span>
@@ -462,6 +479,7 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
                       {it.isDir ? <span className="rv-name-text">{fileName(it.path)}</span> : <MidName name={fileName(it.path)} className="rv-name-text" />}
                       {it.level && <LevelTag level={it.level} />}
                       {it.needsAdmin && <Shielded />}
+                      {deletedForGood(it) && <span className="rv-forgood">Deleted for good, not to the Recycle Bin</span>}
                     </div>
                     {locked ? <span className="rv-locked-why">{lockText(it.lock!)}</span> : <MidPath path={it.path} className="rv-path" />}
                   </div>

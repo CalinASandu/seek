@@ -62,6 +62,10 @@ export function createTauriApi(): SeekApi {
     uninstallState: (appId) => invoke("uninstall_state", { appId }),
     uninstallLeftovers: (appId) => invoke("uninstall_leftovers", { appId }),
     openRecycleBin: () => invoke("open_recycle_bin"),
+    cleanSuggestions: () => invoke("clean_suggestions"),
+    autocleanGet: () => invoke("autoclean_get"),
+    autocleanSet: (kinds, emptyAfterDays) => invoke("autoclean_set", { kinds, emptyAfterDays }),
+    openStorageSettings: () => invoke("open_storage_settings"),
     onCleanEvent(cb) {
       let disposed = false;
       let unlisten: (() => void) | null = null;

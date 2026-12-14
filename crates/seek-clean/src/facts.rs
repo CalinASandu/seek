@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
 use crate::leftovers::{walk_into, OnCloud, Walked};
@@ -523,6 +523,89 @@ fn file_system(root: &str) -> Option<String> {
     unsafe { GetVolumeInformationW(PCWSTR(wide_z(root).as_ptr()), None, None, None, None, Some(&mut buf)) }.ok()?;
     let end = buf.iter().position(|&c| c == 0)?;
     Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Free space of the drive at `root` (`C:\\`) as a share of its size.
+pub fn free_ratio(root: &str) -> Option<f64> {
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: NUL-terminated input, valid out-pointers.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide_z(root).as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    (total > 0).then(|| free as f64 / total as f64)
+}
+
+/// When `p` was last opened (unix epoch ms), only when Windows keeps that date
+/// (`NtfsDisableLastAccessUpdate` has its low bit clear). `None` = unknown.
+pub fn last_opened(p: &Path) -> Option<i64> {
+    let key = wide_z(r"SYSTEM\CurrentControlSet\Control\FileSystem");
+    let setting = read_dword(HKEY_LOCAL_MACHINE, &key, "NtfsDisableLastAccessUpdate").ok()?.unwrap_or(0x8000_0002);
+    if setting & 1 == 1 {
+        return None;
+    }
+    let t = std::fs::metadata(p).ok()?.accessed().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+}
+
+/// How long since the last keyboard or mouse input, in ms.
+pub fn idle_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: `info` is a valid LASTINPUTINFO with its size set.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return 0;
+    }
+    // SAFETY: plain call. Both counters wrap at 2^32 ms; the difference survives the wrap.
+    u64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime))
+}
+
+/// Whether the PC runs on battery, and its charge when Windows knows it (255 = unknown).
+/// A PC that can't say counts as on AC power.
+pub fn on_battery() -> (bool, Option<u8>) {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    // SAFETY: valid out-pointer.
+    if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
+        return (false, None);
+    }
+    (s.ACLineStatus == 0, (s.BatteryLifePercent <= 100).then_some(s.BatteryLifePercent))
+}
+
+/// Puts the calling thread in background mode (low I/O and memory priority) until dropped.
+pub struct BackgroundMode(bool);
+
+impl BackgroundMode {
+    pub fn enter() -> BackgroundMode {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: the pseudo handle of this thread.
+        BackgroundMode(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok())
+    }
+}
+
+impl Drop for BackgroundMode {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+        if self.0 {
+            // SAFETY: the pseudo handle of this thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+/// Steam's folder: `SteamPath` under HKCU\Software\Valve\Steam, else the usual install folders.
+pub fn steam_root() -> Option<PathBuf> {
+    let key = wide_z(r"Software\Valve\Steam");
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated key and value names; `buf`/`size` describe the buffer.
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(wide_z("SteamPath").as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size))
+    };
+    let from_reg = (rc == ERROR_SUCCESS).then(|| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        PathBuf::from(String::from_utf16_lossy(&buf[..end]).replace('/', "\\"))
+    });
+    let usual = ["ProgramFiles(x86)", "ProgramFiles"].into_iter().filter_map(std::env::var_os).map(|p| PathBuf::from(p).join("Steam"));
+    from_reg.into_iter().chain(usual).find(|p| p.join("steamapps").is_dir())
 }
 
 fn volume_total_bytes(root: &str) -> Option<u64> {

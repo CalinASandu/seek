@@ -9,11 +9,14 @@
 compile_error!("Seek's cleanup runs on 64-bit Windows only");
 
 pub mod apps;
+pub mod autoclean;
+pub mod catalog;
 pub mod claims;
 pub mod confidence;
 pub mod dupes;
 pub mod elevated;
 pub mod engine;
+pub mod games;
 pub mod facts;
 pub mod history;
 pub mod leftovers;
@@ -22,4 +25,5 @@ pub mod paths;
 pub mod protect;
 pub mod recycle;
 pub mod remember;
+pub mod suggest;
 mod reasons;

@@ -415,6 +415,17 @@ saved or announced.
 
 ## Next step
 
+**Smart suggestions + auto-clean (2026-12-13/14), uncommitted.** Spec `docs/superpowers/specs/2026-12-13-seek-smart-suggestions-design.md`,
+plan `docs/superpowers/plans/2026-12-13-seek-smart-suggestions.md`, ledger with every ruling in
+`.superpowers/sdd/2026-12-13-seek-smart-suggestions/progress.md`. A catalog of kinds that build up by themselves (`seek-clean`
+`catalog.rs`), cache-like folders found by behaviour (`suggest.rs`), forgotten files and Steam games (`games.rs`), and the Windows
+extras Seek leaves to Storage settings. The Decimator opens on a new **Suggestions** tab; the Overview's "Smart suggestions" row
+shows the same total. **Auto-clean** (`autoclean.rs`, Tauri `autoclean_task.rs`) removes only the kinds the user switches on,
+weekly while the PC is idle (daily when C: is under 10% free), never on battery under 50%, never with UAC; its items go to the
+Recycle Bin and are emptied after 14 days (Settings, 1-365). Windows-level kinds (update downloads, Windows temp) are review-only
+and deleted for good after one UAC prompt. Checks: `cargo test --workspace` 918, clippy clean, `pnpm test` 215, `pnpm build`,
+real-bin tests (`--ignored`) for purge and the auto-clean flow. **Not run:** the real window and a real auto-clean run on this PC.
+
 **Order agreed with the user (2026-12-08).** v0.1.0 is on GitHub Releases (2026-11-26). The hub runs on the Pi (user confirmed).
 1. **Decimator slimming**, `docs/superpowers/plans/2026-11-07-decimator-slimming.md`: Tasks 1-11 done 2026-12-08, committed with item 2.
    Much less was cut than planned: ~-300 net lines incl. tests (seek-clean 11,423 → 11,110, `cleanup.rs` 1,400 → 1,315, UI flat),

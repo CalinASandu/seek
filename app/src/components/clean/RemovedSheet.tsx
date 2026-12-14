@@ -79,11 +79,15 @@ export function RemovedSheet({ onClose, notify }: { onClose: () => void; notify:
                 <div className="removed-meta">
                   <span className="tnum">{formatSize(e.size)}</span>
                   <span className="removed-when">
-                    {WHY_VERB[e.why]} · {formatRelative(e.timeMs)}
+                    {e.run ? "Auto-clean" : WHY_VERB[e.why]} · {formatRelative(e.timeMs)}
                   </span>
                 </div>
                 <div className="removed-act">
-                  {e.leftReason !== null ? (
+                  {e.deleted ? (
+                    <span className="removed-left" title={e.run ? "Auto-clean emptied it from the Recycle Bin." : "Deleted for good, not to the Recycle Bin."}>
+                      {e.run ? "Emptied from the Recycle Bin" : "Deleted for good"}
+                    </span>
+                  ) : e.leftReason !== null ? (
                     <span className="removed-left" title={e.leftReason}>
                       {e.leftReason}
                     </span>

@@ -139,7 +139,7 @@ export interface TypeTotal {
 // ---- Decimator (Cleanup): mirrors crates/seek-clean/src/model.rs --------------------------------------------
 
 /** Why an item is up for removal. */
-export type Why = "duplicate" | "leftover" | "uninstall" | "staleData" | "picked";
+export type Why = "duplicate" | "leftover" | "uninstall" | "staleData" | "picked" | "clutter" | "forgotten";
 
 /** Why an item cannot be removed. */
 export type Lock =
@@ -251,7 +251,9 @@ export type PrepareRequest =
   | { kind: "folders"; why: Why; ids: number[]; appId?: string }
   | { kind: "stale"; ids: number[] }
   /** Files ticked in the Overview's day panel, named by the ids `historyDay` gave them. */
-  | { kind: "picked"; ids: number[] };
+  | { kind: "picked"; ids: number[] }
+  /** Items of the last Suggestions list, by the ids `cleanSuggestions` gave them. */
+  | { kind: "suggestions"; ids: number[] };
 
 export interface ReviewItem {
   id: number;
@@ -273,7 +275,8 @@ export interface Prepared {
 }
 
 /** Tagged by `kind`, like the Rust enum. */
-export type Outcome = { kind: "moved"; binPath: string } | { kind: "left"; reason: string };
+/** `deleted`: gone for good, not to the Recycle Bin (Windows-level clutter only). */
+export type Outcome = { kind: "moved"; binPath: string } | { kind: "deleted" } | { kind: "left"; reason: string };
 export interface ItemOutcome {
   id: number;
   path: string;
@@ -314,6 +317,66 @@ export interface HistoryEntry {
   putBackMs: number | null;
   /** The admin step moved it, so Put back can't do it: it is restored from the Recycle Bin. */
   needsAdmin: boolean;
+  /** Gone for good: deleted, or emptied from the Recycle Bin by auto-clean. Nothing to put back. */
+  deleted?: boolean;
+  /** The auto-clean run that removed it; absent or null when the user removed it. */
+  run?: string | null;
+}
+
+/** A file or folder Seek's index found for a suggestion. */
+export interface FoundEntry {
+  path: string;
+  isDir: boolean;
+  size: number;
+  files: number;
+  newestMs: number;
+}
+
+/** One catalog kind and what of it can go now. `ids[i]` reviews `items[i]`. */
+export interface KindRow {
+  kind: string;
+  name: string;
+  about: string;
+  size: number;
+  items: FoundEntry[];
+  needsAdmin: boolean;
+  autoAllowed: boolean;
+  ids: number[];
+}
+
+/** A Steam game not played for a long while; removed through its uninstaller. */
+export interface GameRow {
+  appId: string;
+  name: string;
+  folder: string;
+  size: number;
+  /** null: never played since it was installed. */
+  lastPlayedMs: number | null;
+  updatedMs: number;
+}
+
+/** One of Windows' own cleanups: shown, never run by Seek. */
+export interface ExtraRow {
+  name: string;
+  about: string;
+  size: number | null;
+}
+
+export interface Suggestions {
+  creep: KindRow[];
+  detected: LeftoverRow[];
+  forgotten: LeftoverRow[];
+  games: GameRow[];
+  windowsExtras: ExtraRow[];
+}
+
+export interface AutoSettings {
+  kinds: string[];
+  emptyAfterDays: number;
+  lastRunMs: number;
+  lastLowRunMs: number;
+  /** Every kind auto-clean may take, for the switches. */
+  choices: { id: string; name: string }[];
 }
 export interface PutBackResult {
   id: string;
@@ -441,4 +504,10 @@ export interface SeekApi {
   uninstallState(appId: string): Promise<UninstallState>;
   uninstallLeftovers(appId: string): Promise<LeftoverRow[]>;
   openRecycleBin(): Promise<void>;
+  /** Everything Seek suggests freeing now; read from the index, never a disk walk. */
+  cleanSuggestions(): Promise<Suggestions>;
+  autocleanGet(): Promise<AutoSettings>;
+  /** Kinds auto-clean may not take are dropped; returns what was saved. */
+  autocleanSet(kinds: string[], emptyAfterDays: number): Promise<AutoSettings>;
+  openStorageSettings(): Promise<void>;
 }

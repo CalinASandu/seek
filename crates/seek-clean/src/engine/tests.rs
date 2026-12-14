@@ -261,7 +261,7 @@ fn left(r: &CommitResult, id: u32) -> String {
         .outcome
     {
         Outcome::Left { reason } => reason.clone(),
-        Outcome::Moved { .. } => panic!("item {id} was moved"),
+        Outcome::Moved { .. } | Outcome::Deleted => panic!("item {id} was removed"),
     }
 }
 
@@ -1216,3 +1216,103 @@ fn a_folder_with_something_unreadable_inside_is_locked_unreadable_not_dropped_as
 
 mod uninstall;
 mod history;
+
+// ---- Smart suggestions ------------------------------------------------------------------------------
+
+fn item(p: &Path, why: Why) -> Candidate {
+    Candidate::Item { path: p.to_path_buf(), why, is_dir: p.is_dir(), level: None, reasons: vec![] }
+}
+
+fn elevated_env() -> (Env, Engine) {
+    let env = Env::new(false);
+    let b = env.dir.path();
+    let s = |p: &str| b.join(p).to_string_lossy().into_owned();
+    let places = Places::for_tests(&s("win"), &[&s("pf")], &s("users"), &s("users/me"), &s("pd"), &[&s("users/me/appdata")]);
+    let engine = Engine::new_elevated(places, env.rec.clone(), env.wrap.clone(), env.claims.clone());
+    (env, engine)
+}
+
+#[test]
+fn admin_clutter_is_deleted_for_good_never_through_a_junction() {
+    let (env, engine) = elevated_env();
+    let log = env.file(r"win\Temp\old.log", b"old");
+    let sub = env.p(r"win\Temp\setup");
+    env.file(r"win\Temp\setup\a.bin", b"aaaa");
+    let keep = env.file(r"users\me\docs\precious.txt", b"mine");
+    assert!(make_junction(&sub.join("docs"), &env.p(r"users\me\docs")));
+    let prep = engine.prepare(vec![item(&log, Why::Clutter), item(&sub, Why::Clutter)], &[]);
+    assert!(prep.items.iter().all(|i| i.lock.is_none() && i.needs_admin), "{:?}", prep.items);
+    let r = engine.commit(&prep.token, &[0, 1], &[]).unwrap();
+    assert!(r.items.iter().all(|i| i.outcome == Outcome::Deleted), "{:?}", r.items);
+    assert!(!log.exists() && !sub.exists());
+    assert!(keep.exists(), "what a junction points to is never deleted");
+    assert!(env.rec.calls().is_empty(), "nothing went to the Recycle Bin");
+    assert_eq!(r.moved_bytes, 3 + 4);
+}
+
+#[test]
+fn user_clutter_is_recycled_and_a_dir_is_allowed() {
+    let env = Env::new(false);
+    let cache = env.p(r"users\me\appdata\Chrome\Cache\Cache_Data");
+    env.file(r"users\me\appdata\Chrome\Cache\Cache_Data\f_0001", b"cached");
+    let prep = env.engine.prepare(vec![item(&cache, Why::Clutter)], &[]);
+    assert_eq!(prep.items[0].lock, None, "{:?}", prep.items[0]);
+    assert!(!prep.items[0].needs_admin);
+    let r = env.engine.commit(&prep.token, &[0], &[]).unwrap();
+    assert!(is_moved(&r, 0));
+    assert_eq!(env.rec.calls(), [cache]);
+}
+
+#[test]
+fn forgotten_is_files_only_and_clutter_in_system_folders_stays_locked() {
+    let env = Env::new(false);
+    let dl = env.p(r"users\me\docs\old");
+    env.file(r"users\me\docs\old\a.zip", b"z");
+    let sys = env.file(r"win\System32\x.dll", b"x");
+    let prep = env.engine.prepare(vec![item(&dl, Why::Forgotten), item(&sys, Why::Clutter)], &[]);
+    assert_eq!(prep.items[0].lock, Some(Lock::UnsupportedPath), "a forgotten item is a file");
+    assert_eq!(prep.items[1].lock, Some(Lock::SystemFolder));
+}
+
+#[test]
+fn admin_clutter_reached_through_a_junction_is_locked_not_deleted() {
+    let (env, engine) = elevated_env();
+    std::fs::create_dir_all(env.p(r"win\Temp")).unwrap();
+    let keep = env.file(r"users\me\docs\precious.txt", b"mine");
+    assert!(make_junction(&env.p(r"win\Temp\link"), &env.p(r"users\me\docs")));
+    let via = env.p(r"win\Temp\link\precious.txt");
+    let prep = engine.prepare(vec![item(&via, Why::Clutter)], &[]);
+    assert!(prep.items[0].lock.is_some(), "{:?}", prep.items[0]);
+    let _ = engine.commit(&prep.token, &[0], &[]);
+    assert!(keep.exists());
+}
+
+#[test]
+fn a_full_bin_never_blocks_a_delete_for_good() {
+    let (env, engine) = elevated_env();
+    let log = env.file(r"win\Temp\old.log", b"old");
+    env.wrap.block.lock().unwrap().insert(log.clone());
+    let prep = engine.prepare(vec![item(&log, Why::Clutter)], &[]);
+    assert_eq!(prep.items[0].lock, None);
+}
+
+#[test]
+fn clutter_in_program_files_is_locked() {
+    let env = Env::new(false);
+    let f = env.file(r"pf\App\cache\x.bin", b"x");
+    let prep = env.engine.prepare(vec![item(&f, Why::Clutter)], &[]);
+    assert_eq!(prep.items[0].lock, Some(Lock::ProgramFiles));
+}
+
+
+#[test]
+fn clutter_never_takes_a_profile_folder_or_a_whole_app_data_folder() {
+    // What a wrong %TEMP% (the profile, or AppData\Local itself) would offer as "temporary files".
+    let env = Env::new(false);
+    env.file(r"users\me\Documents\cv.docx", b"mine");
+    env.file(r"users\me\appdata\Google\Chrome\prefs", b"p");
+    let docs = env.p(r"users\me\Documents");
+    let google = env.p(r"users\me\appdata\Google");
+    let prep = env.engine.prepare(vec![item(&docs, Why::Clutter), item(&google, Why::Clutter)], &[]);
+    assert!(prep.items.iter().all(|i| i.lock.is_some()), "{:?}", prep.items);
+}

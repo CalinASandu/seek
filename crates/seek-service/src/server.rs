@@ -333,6 +333,9 @@ async fn handle(state: Arc<State>, conn: Arc<Conn>, req: Request) -> Response {
             .await
             .unwrap_or_else(|e| err(format!("listing stale data failed: {e}"))),
         Request::FolderFacts { paths } => folder_facts(state, conn, paths).await,
+        r @ (Request::SuggestChildren { .. } | Request::SuggestFolders { .. } | Request::SuggestFiles { .. }) => {
+            suggest(state, conn, r).await
+        }
         Request::Status => Response::Status(status(&state)),
         Request::Subscribe => Response::Ok,
         Request::StartPairing
@@ -689,41 +692,88 @@ async fn same_size_files(
 /// `Some(None)` for the drive root, `Some(Some(row))` for a live folder, `None` when there is no such folder.
 /// What the index knows about each folder in `paths`, for the folders on this PC's online drives.
 /// Hidden rows are handled as the space view does; a hidden folder is not found.
+/// Runs `f` on each loaded, online index of this PC that holds any of `paths` (full paths), with
+/// the asker's hidden-rows mask and the positions in `paths` on that drive.
+fn on_own_drives(state: &State, conn: &Conn, paths: &[String], what: &'static str, mut f: impl FnMut(&DeviceIndex, &str, Option<&[bool]>, Vec<usize>)) {
+    let me = state.host_id();
+    for s in state.snapshot(what) {
+        if s.device.indexed_by_host != me || s.device.state != DeviceState::Online {
+            continue;
+        }
+        let mount = s.device.last_mount_point.as_str();
+        let prefix = format!("{}\\", mount.trim_end_matches('\\').to_lowercase());
+        let mine: Vec<usize> = (0..paths.len()).filter(|&i| paths[i].to_lowercase().starts_with(&prefix)).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let ix = s.index.read().unwrap();
+        let hidden = state.hidden_for(&s.device, &conn.sid, conn.elevated, &conn.hidden);
+        let mask = state.hidden_mask(&s.device, &ix, &conn.sid, &hidden);
+        f(&ix, mount, mask.as_deref().map(Vec::as_slice), mine);
+    }
+}
+
 async fn folder_facts(state: Arc<State>, conn: Arc<Conn>, paths: Vec<String>) -> Response {
     tokio::task::spawn_blocking(move || {
-        let me = state.host_id();
         let mut facts: Vec<Option<seek_core::FolderFact>> = vec![None; paths.len()];
-        for s in state.snapshot("folder facts") {
-            if s.device.indexed_by_host != me || s.device.state != DeviceState::Online {
-                continue;
-            }
-            let mount = s.device.last_mount_point.as_str();
-            let prefix = format!("{}\\", mount.trim_end_matches('\\').to_lowercase());
-            let mine: Vec<usize> = (0..paths.len()).filter(|&i| paths[i].to_lowercase().starts_with(&prefix)).collect();
-            if mine.is_empty() {
-                continue;
-            }
-            let ix = s.index.read().unwrap();
-            let hidden = state.hidden_for(&s.device, &conn.sid, conn.elevated, &conn.hidden);
-            let mask = state.hidden_mask(&s.device, &ix, &conn.sid, &hidden);
+        on_own_drives(&state, &conn, &paths, "folder facts", |ix, mount, mask, mine| {
             let wanted: Vec<&str> = mine.iter().map(|&i| paths[i].as_str()).collect();
             let found = ix.find_folders(mount, &wanted);
             let visible: Vec<(usize, u32)> = mine
                 .iter()
                 .zip(found)
                 .filter_map(|(&i, row)| row.map(|r| (i, r)))
-                .filter(|&(_, r)| !mask.as_ref().is_some_and(|m| m[r as usize]))
+                .filter(|&(_, r)| !mask.is_some_and(|m| m[r as usize]))
                 .collect();
             let rows: Vec<u32> = visible.iter().map(|&(_, r)| r).collect();
-            let got = seek_core::folder_facts(&ix, mask.as_deref().map(Vec::as_slice), &rows);
+            let got = seek_core::folder_facts(ix, mask, &rows);
             for ((i, _), f) in visible.into_iter().zip(got) {
                 facts[i] = Some(f);
             }
-        }
+        });
         Response::FolderFacts { facts }
     })
     .await
     .unwrap_or_else(|e| err(format!("folder facts failed: {e}")))
+}
+
+/// Smart suggestions' questions of the index: see the `Suggest*` requests.
+async fn suggest(state: Arc<State>, conn: Arc<Conn>, req: Request) -> Response {
+    use seek_core::suggest;
+    tokio::task::spawn_blocking(move || match req {
+        Request::SuggestChildren { paths } => {
+            let mut children = vec![None; paths.len()];
+            on_own_drives(&state, &conn, &paths, "suggest", |ix, mount, mask, mine| {
+                for i in mine {
+                    children[i] = suggest::children(ix, mount, mask, &paths[i]);
+                }
+            });
+            Response::SuggestChildren { children }
+        }
+        Request::SuggestFolders { under, names, min_size } => {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut found = Vec::new();
+            on_own_drives(&state, &conn, &under, "suggest", |ix, mount, mask, mine| {
+                let roots: Vec<&str> = mine.iter().map(|&i| under[i].as_str()).collect();
+                found.extend(suggest::folders_named(ix, mount, mask, &roots, &names, min_size));
+            });
+            Response::SuggestFound { found }
+        }
+        Request::SuggestFiles { under, exts, min_size, changed_before_ms, limit } => {
+            let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
+            let mut found = Vec::new();
+            on_own_drives(&state, &conn, &under, "suggest", |ix, mount, mask, mine| {
+                let roots: Vec<&str> = mine.iter().map(|&i| under[i].as_str()).collect();
+                found.extend(suggest::old_files(ix, mount, mask, &roots, &exts, min_size, changed_before_ms, limit as usize));
+            });
+            found.sort_by_key(|e| std::cmp::Reverse(e.size));
+            found.truncate(limit as usize);
+            Response::SuggestFound { found }
+        }
+        _ => err("not a suggest request"),
+    })
+    .await
+    .unwrap_or_else(|e| err(format!("suggest failed: {e}")))
 }
 
 fn space_folder(ix: &DeviceIndex, mount: &str, path: &str) -> Option<Option<u32>> {

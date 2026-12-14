@@ -715,6 +715,90 @@ pub fn undelete_unchecked(bin_path: &str) -> Result<(), String> {
     })
 }
 
+/// Deletes `path` for good, never through a link: a link (a symlink or a junction) is removed
+/// itself, never what it points to. What can't be deleted (in use, refused) stays and the rest
+/// goes; `Err` says how much stayed. For Windows-level clutter only.
+pub fn delete_for_good(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "It was gone already".to_string())?;
+    // Folders, and links to folders, go through std's `remove_dir_all`, which works on handles and
+    // never follows a junction or symlink (it removes the link itself), so nothing can be swapped
+    // under it. It stops at the first file it can't delete; that file and what follows it stay.
+    let gone = if meta.file_attributes() & 0x10 != 0 {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path).or_else(|_| {
+            let mut perm = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(path, perm).and_then(|_| std::fs::remove_file(path))
+        })
+    };
+    match gone {
+        Ok(()) => Ok(()),
+        Err(_) if std::fs::symlink_metadata(path).is_err() => Ok(()),
+        Err(e) if meta.is_dir() => Err(format!("Windows refused to delete part of it ({e}); what it could delete is gone and the rest stayed")),
+        Err(e) => Err(format!("Windows refused to delete it ({e})")),
+    }
+}
+
+/// What a Recycle Bin `$I` file says about its `$R` item: the original path, its size and when it
+/// was deleted (unix epoch ms). Both the Vista (v1, fixed 260-char path) and Windows 10+ (v2) forms.
+pub fn read_bin_info(info: &[u8]) -> Option<(String, u64, i64)> {
+    let u64_at = |o: usize| info.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let version = u64_at(0)?;
+    let size = u64_at(8)?;
+    let ticks = u64_at(16)? as i64;
+    let (start, chars) = match version {
+        1 => (24, 260),
+        2 => (28, u32::from_le_bytes(info.get(24..28)?.try_into().ok()?) as usize),
+        _ => return None,
+    };
+    let units: Vec<u16> = info.get(start..start + chars * 2)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let deleted = ticks.checked_sub(116_444_736_000_000_000)? / 10_000;
+    Some((String::from_utf16(&units).ok()?, size, deleted))
+}
+
+/// Deletes the bin item `bin_path` (`...\$Recycle.Bin\<sid>\$R...`) and its `$I` record for good,
+/// only when the record says it is `original` of `size` bytes, deleted close to `near_ms`.
+pub fn purge_recorded(bin_path: &Path, original: &str, size: u64, near_ms: i64) -> Result<(), String> {
+    if !bin_at_drive_root(bin_path) {
+        return Err("That is not an item of the Recycle Bin.".into());
+    }
+    purge_at(bin_path, original, size, near_ms)
+}
+
+/// True when `bin_path` is `X:\$Recycle.Bin\<sid>\<item>`: the bin folder right at a drive root.
+pub fn bin_at_drive_root(bin_path: &Path) -> bool {
+    let root = bin_path.parent().and_then(Path::parent).and_then(Path::parent);
+    root.is_some_and(|r| r.parent().is_none() && r.to_string_lossy().len() <= 3)
+}
+
+/// `purge_recorded` without the drive-root check (tests build a bin in a temp folder).
+pub(crate) fn purge_at(bin_path: &Path, original: &str, size: u64, near_ms: i64) -> Result<(), String> {
+    let name = bin_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let in_bin = bin_path.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("$recycle.bin"));
+    let plain = !bin_path.to_string_lossy().split(['\\', '/']).any(|s| s == ".." || s == ".");
+    let Some(rest) = name.strip_prefix("$R").filter(|_| in_bin && plain) else {
+        return Err("That is not an item of the Recycle Bin.".into());
+    };
+    let info = bin_path.with_file_name(format!("$I{rest}"));
+    let present = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let Ok(bytes) = std::fs::read(&info) else {
+        // No record: emptied already (by the user or Windows) unless the item itself is still there.
+        return if present(bin_path) { Err(NOT_IN_BIN.to_string()) } else { Ok(()) };
+    };
+    let (orig, recorded, deleted) = read_bin_info(&bytes).ok_or("The Recycle Bin's record of it couldn't be read, so it stayed.")?;
+    if !orig.eq_ignore_ascii_case(original) || recorded != size || !deletion_fits(deleted, near_ms) {
+        return Err("The Recycle Bin's record of it doesn't match what Seek moved, so it stayed.".into());
+    }
+    if present(bin_path) {
+        delete_for_good(bin_path)?;
+    }
+    let _ = std::fs::remove_file(&info);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::paths::is_plain_drive_path;

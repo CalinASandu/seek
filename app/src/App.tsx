@@ -17,6 +17,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
 import { ViewSwitch, type View } from "./components/ViewSwitch";
+import { useCleanup } from "./hooks/useCleanup";
 import { useDevices } from "./hooks/useDevices";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { useMouseNav } from "./hooks/useMouseNav";
@@ -107,6 +108,8 @@ function Shell() {
     [devices, remotePc],
   );
   const [cleanTab, setCleanTab] = useState<{ tab: CleanTab } | undefined>(undefined);
+  // One Decimator controller for the window: the Overview's Smart suggestions row reads its list.
+  const cleanCtl = useCleanup(api, view === "clean");
   const [cleanOpened, setCleanOpened] = useState(view === "clean");
   useEffect(() => {
     if (view === "clean") setCleanOpened(true);
@@ -269,6 +272,7 @@ function Shell() {
           onUnprotect={unprotectPath}
           notify={notify}
           openTab={cleanTab}
+          ctl={cleanCtl}
         />
       )}
       {view === "clean" ? null : view === "overview" ? (
@@ -286,6 +290,7 @@ function Shell() {
               setView("clean");
             }}
             onProtect={protectPath}
+            clean={cleanCtl}
           />
         </main>
       ) : view === "space" ? (

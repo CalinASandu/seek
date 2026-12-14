@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowDownRight, ArrowUpRight, ChevronRight, Copy, FileX2, FolderX, HardDrive, Sparkles } from "lucide-react";
 import { useApi } from "../../api/context";
+import type { CleanController } from "../../hooks/useCleanup";
+import { useStore } from "../../lib/store";
 import type { Device, DriveHistory, PastMonth } from "../../api/types";
-import { likelyLeftovers } from "../../lib/clean";
+import { autoCleaned, likelyLeftovers, suggestionsTotal } from "../../lib/clean";
 import { formatRelative, formatSize, lastName, pluralize } from "../../lib/format";
 import { pickHeadline, storyScore, type HeadlineInput } from "../../lib/headlines";
 import { DAY, RANGES, bucketEnd, bucketLabel, flows, fullBy, measuredDays, movers, series, usedAt, type Range } from "../../lib/history";
@@ -17,7 +19,9 @@ interface Props {
   drives: Device[];
   /** Opens a folder of a drive in Space. */
   onOpenFolder: (deviceId: string, path: string) => void;
-  onOpenClean: (tab: "duplicates" | "leftovers") => void;
+  onOpenClean: (tab: "suggestions" | "duplicates" | "leftovers") => void;
+  /** The Decimator's suggestions, so this row and the tab show one listing and one total. */
+  clean: Pick<CleanController, "sugg" | "auto" | "loadSuggestions">;
   /** "Always protect" from the review of picked files. */
   onProtect: (path: string) => Promise<void>;
 }
@@ -41,6 +45,14 @@ interface FreeUp {
   leftovers: number;
   leftoverCount: number;
   freed: number;
+  /** What auto-clean removed in the last 30 days, and how much of it still waits in the Recycle Bin. */
+  auto: { cleaned: number; inBin: number };
+}
+
+/** The Smart suggestions row: the shared total, and auto-clean's days before it empties the bin. */
+interface Smart {
+  total: number;
+  emptyAfterDays: number;
 }
 
 const NO_HISTORY: DriveHistory = { version: 1, fill: [], folders: [], gone: [] };
@@ -117,7 +129,17 @@ function Ridge({ points, color }: { points: { t: number; used: number; total: nu
   );
 }
 
-export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: Props) {
+/** Under "Smart suggestions": what auto-clean did this month, else what the tab holds. */
+export function smartLine(free: FreeUp | null, smart: Smart | null): string {
+  const auto = free?.auto;
+  if (auto && auto.cleaned > 0) {
+    const bin = auto.inBin > 0 ? `, ${formatSize(auto.inBin)} in the Recycle Bin, emptied after ${pluralize(smart?.emptyAfterDays ?? 14, "day")}` : "";
+    return `Auto-clean cleaned ${formatSize(auto.cleaned)} this month${bin}`;
+  }
+  return "Caches, forgotten files and games";
+}
+
+export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect, clean }: Props) {
   const api = useApi();
   const [data, setData] = useState<Record<string, Loaded>>({});
   const [range, setRangeState] = useState<Range>(readRange);
@@ -128,6 +150,9 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: P
   /** Where the selected bar's new files landed, as its panel loaded them (keyed by the bar's start). */
   const [landed, setLanded] = useState<{ start: number; folders: [string, number][] } | null>(null);
   const [free, setFree] = useState<FreeUp | null>(null);
+  const sugg = useStore(clean.sugg, (s) => s.data);
+  const emptyAfterDays = useStore(clean.auto, (a) => a?.emptyAfterDays ?? 14);
+  const smart: Smart | null = sugg ? { total: suggestionsTotal(sugg), emptyAfterDays } : null;
   const now = useMemo(() => Date.now(), []);
   const ids = drives.map((d) => d.id).join(",");
 
@@ -161,7 +186,8 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: P
           dupeGroups: scan.found.length,
           leftovers: likely.reduce((a, r) => a + r.size, 0),
           leftoverCount: likely.length,
-          freed: hist.filter((h) => h.binPath && h.timeMs >= monthAgo && !h.putBackMs).reduce((a, h) => a + h.size, 0),
+          freed: hist.filter((h) => (h.binPath || h.deleted) && h.timeMs >= monthAgo && !h.putBackMs).reduce((a, h) => a + h.size, 0),
+          auto: autoCleaned(hist, monthAgo),
         });
       },
       () => undefined,
@@ -170,6 +196,11 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: P
       live = false;
     };
   }, [api]);
+
+  // Read once and kept: building the list again would replace the one the tab reviews from.
+  useEffect(() => {
+    if (clean.sugg.get().status === "idle") clean.loadSuggestions();
+  }, [clean]);
 
   const setMode = (m: Mode) => {
     setModeState(m);
@@ -524,12 +555,16 @@ export function OverviewView({ drives, onOpenFolder, onOpenClean, onProtect }: P
                 <ChevronRight size={14} className="ov-row-go" />
               </button>
             </li>
-            <li className="ov-row is-static is-soon">
-              <Sparkles size={15} strokeWidth={1.75} className="ov-row-icon" />
-              <span className="ov-row-main">
-                <span className="ov-row-name">Smart suggestions</span>
-                <span className="ov-row-path">Caches and files you never open. Coming soon.</span>
-              </span>
+            <li>
+              <button type="button" className="ov-row" onClick={() => onOpenClean("suggestions")}>
+                <Sparkles size={15} strokeWidth={1.75} className="ov-row-icon" />
+                <span className="ov-row-main">
+                  <span className="ov-row-name">Smart suggestions</span>
+                  <span className="ov-row-path">{smartLine(free, smart)}</span>
+                </span>
+                <span className="ov-row-val">{smart ? (smart.total > 0 ? formatSize(smart.total) : "Clean") : ""}</span>
+                <ChevronRight size={14} className="ov-row-go" />
+              </button>
             </li>
           </ul>
         </section>

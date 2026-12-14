@@ -1,5 +1,6 @@
 //! Seek desktop app: Tauri shell around the React UI, talking to seek-service over a named pipe.
 
+mod autoclean_task;
 mod cleanup;
 mod commands;
 mod pipe;
@@ -166,6 +167,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { events_link.run_events(handle).await });
             let (handle, wake_link) = (app.handle().clone(), link.clone());
             tauri::async_runtime::spawn(keep_service_awake(handle, wake_link, clean.clone()));
+            autoclean_task::start(clean.clone(), Arc::new(ServiceLink::default()));
             // Shares get their own connection: a multi-megabyte index upload must not sit in front of
             // the window's searches on the shared one.
             app.manage(shares::start(Arc::new(ServiceLink::default())));
@@ -235,6 +237,10 @@ pub fn run() {
             cleanup::uninstall_start,
             cleanup::uninstall_state,
             cleanup::uninstall_leftovers,
+            autoclean_task::clean_suggestions,
+            autoclean_task::autoclean_get,
+            autoclean_task::autoclean_set,
+            autoclean_task::open_storage_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Seek");

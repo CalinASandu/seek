@@ -26,6 +26,11 @@ fn known_raw(id: &GUID) -> Option<String> {
     }
 }
 
+/// A known folder as Windows writes it (`FOLDERID_*`), for callers outside this module.
+pub fn known_folder(id: &GUID) -> Option<String> {
+    known_raw(id)
+}
+
 fn known(id: &GUID) -> Option<String> {
     known_raw(id).map(|s| canon(Path::new(&s)))
 }
@@ -117,6 +122,25 @@ impl Places {
     /// The two Start Menu `Programs` folders (the user's, then all users'), real capitalization.
     pub fn start_menu_roots(&self) -> &[PathBuf] {
         &self.start_menus
+    }
+
+    /// True if `canon_path` (in `canon` form) is strictly inside a folder a `needs_admin` catalog
+    /// kind removes from (`C:\Windows\Temp\x`, never `C:\Windows\Temp` itself): the only places in
+    /// the Windows folder or ProgramData a `Clutter` item may come from.
+    pub fn in_admin_clutter(&self, canon_path: &str) -> bool {
+        use crate::catalog::{Base, KINDS};
+        KINDS.iter().filter(|k| k.needs_admin).flat_map(|k| k.paths).any(|&(base, rel)| {
+            let root = match base {
+                Base::Windows => &self.windows,
+                Base::ProgramData => &self.program_data,
+                _ => return false,
+            };
+            if root.is_empty() || rel.contains('*') {
+                return false;
+            }
+            let dir = format!("{}\\{}", root.trim_end_matches('\\'), rel.to_lowercase());
+            canon_path.len() > dir.len() && is_inside(canon_path, &dir)
+        })
     }
 
     /// True if `canon_path` (in `canon` form) is inside `<ProgramData>`.
@@ -306,6 +330,22 @@ impl Places {
                 }))
     }
 
+    /// True if `canon_path` (in `canon` form) is inside a cloud sync folder in the profile (OneDrive,
+    /// Google Drive, Dropbox, iCloud Drive, Box): removing a file there removes it from the cloud too.
+    pub fn in_sync_folder(&self, canon_path: &str) -> bool {
+        const NAMES: [&str; 6] = ["google drive", "my drive", "icloud drive", "iclouddrive", "box", "creative cloud files"];
+        const PREFIXES: [&str; 2] = ["onedrive", "dropbox"];
+        let profile = self.profile.trim_end_matches('\\');
+        let Some(rest) = canon_path.strip_prefix(profile).and_then(|r| r.strip_prefix('\\')) else { return false };
+        let top = rest.split('\\').next().unwrap_or("");
+        !profile.is_empty() && (NAMES.contains(&top) || PREFIXES.iter().any(|p| top.starts_with(p)))
+    }
+
+    /// True if `canon_path` (in `canon` form) is a whole app's folder: directly inside an AppData root.
+    pub fn is_app_data_child(&self, canon_path: &str) -> bool {
+        canon_path.rsplit_once('\\').is_some_and(|(parent, _)| self.app_data.iter().any(|a| !a.is_empty() && a.trim_end_matches('\\') == parent))
+    }
+
     /// True if `canon_path` (in `canon` form) is inside `<ProgramData>\Package Cache`.
     pub fn in_package_cache(&self, canon_path: &str) -> bool {
         !self.program_data.is_empty() && is_inside(canon_path, &format!("{}\\package cache", self.program_data.trim_end_matches('\\')))
@@ -377,25 +417,27 @@ pub fn lock_for(
     why: Why,
     user_protected: &[String],
 ) -> Option<Lock> {
-    let dup = matches!(why, Why::Duplicate | Why::Picked);
+    let dup = matches!(why, Why::Duplicate | Why::Picked | Why::Forgotten);
     if !is_supported(canon_path) {
         return Some(Lock::UnsupportedPath);
     }
+    // Windows-level clutter: only inside a `needs_admin` catalog folder may a system path be removed.
+    let admin_clutter = why == Why::Clutter && places.in_admin_clutter(canon_path);
     // Second guard: with no Windows folder known, nothing can be judged.
-    if places.windows.is_empty() || is_system(places, canon_path) {
+    if places.windows.is_empty() || (is_system(places, canon_path) && !admin_clutter) {
         return Some(Lock::SystemFolder);
     }
     if is_other_user(places, canon_path) {
         return Some(Lock::OtherUser);
     }
-    if dup && places.program_files.iter().any(|p| is_inside(canon_path, p)) {
+    if (dup || why == Why::Clutter) && places.program_files.iter().any(|p| is_inside(canon_path, p)) {
         return Some(Lock::ProgramFiles);
     }
     // ProgramData: duplicates are locked, leftovers are never listed (so locked here as a
     // second line of defence). Only Seek's own stale files (`StaleData`) may be touched.
     // The one exception: a Start Menu shortcut an uninstall left (all users' shortcuts live there).
     let start_menu_link = why == Why::Uninstall && places.is_start_menu_shortcut(canon_path);
-    if why != Why::StaleData && !start_menu_link && is_inside(canon_path, &places.program_data) {
+    if why != Why::StaleData && !start_menu_link && !admin_clutter && is_inside(canon_path, &places.program_data) {
         return Some(Lock::AppData);
     }
     if dup && places.app_data.iter().any(|p| is_inside(canon_path, p)) {
@@ -417,7 +459,7 @@ pub fn candidate_lock(places: &Places, canon_path: &str, why: Why) -> Option<Loc
     let ok = match why {
         Why::Leftover => is_scan_root_child(places, canon_path) && !never_listed(places, canon_path),
         Why::StaleData => is_seek_data_file(places, canon_path),
-        Why::Duplicate | Why::Uninstall | Why::Picked => true,
+        Why::Duplicate | Why::Uninstall | Why::Picked | Why::Clutter | Why::Forgotten => true,
     };
     (!ok).then_some(Lock::UnsupportedPath)
 }
@@ -870,5 +912,42 @@ mod tests {
         assert!(!never_listed(&places, &format!(r"{local}\oldapp")));
         let users = canon(Path::new(profile.rsplit_once('\\').unwrap().0));
         assert!(never_listed(&places, &format!(r"{users}\someone-else\x")));
+    }
+
+    #[test]
+    fn clutter_in_windows_only_inside_admin_kinds() {
+        assert_eq!(lock(r"C:\Windows\Temp\old.log", Why::Clutter), None);
+        assert_eq!(lock(r"C:\Windows\SoftwareDistribution\Download\abc", Why::Clutter), None);
+        assert_eq!(lock(r"C:\Windows\Temp", Why::Clutter), Some(Lock::SystemFolder), "never the kind folder itself");
+        assert_eq!(lock(r"C:\Windows\System32\x.dll", Why::Clutter), Some(Lock::SystemFolder));
+        assert_eq!(lock(r"C:\Windows\Tempest\x", Why::Clutter), Some(Lock::SystemFolder), "whole segments only");
+        assert_eq!(lock(r"C:\Windows\Temp\old.log", Why::Leftover), Some(Lock::SystemFolder), "only clutter");
+        assert_eq!(lock(r"C:\Windows\Temp\old.log", Why::Forgotten), Some(Lock::SystemFolder));
+    }
+
+    #[test]
+    fn clutter_in_program_data_only_inside_admin_kinds() {
+        assert_eq!(lock(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive", Why::Clutter), None);
+        assert_eq!(lock(r"C:\ProgramData\Microsoft\Windows\Start Menu\x", Why::Clutter), Some(Lock::AppData));
+        assert_eq!(lock(r"C:\ProgramData\SomeApp\cache", Why::Clutter), Some(Lock::AppData));
+    }
+
+    #[test]
+    fn user_level_clutter_is_not_locked_by_app_data_but_protected_paths_win() {
+        let cache = r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data";
+        assert_eq!(lock(cache, Why::Clutter), None);
+        assert_eq!(lock(cache, Why::Duplicate), Some(Lock::AppData));
+        let prot = vec![r"C:\Users\me\AppData\Local\Google".to_string()];
+        assert_eq!(lock_p(cache, Why::Clutter, &prot), Some(Lock::Protected));
+        let prot = vec![r"C:\Windows\Temp".to_string()];
+        assert_eq!(lock_p(r"C:\Windows\Temp\a", Why::Clutter, &prot), Some(Lock::Protected));
+        assert_eq!(lock(r"C:\Users\other\AppData\Local\Temp\x", Why::Clutter), Some(Lock::OtherUser));
+    }
+
+    #[test]
+    fn forgotten_is_locked_like_picked() {
+        for p in [r"C:\Program Files\App\big.iso", r"C:\Users\me\AppData\Roaming\x.zip", r"C:\Users\me\Downloads\setup.exe"] {
+            assert_eq!(lock(p, Why::Forgotten), lock(p, Why::Picked), "{p}");
+        }
     }
 }

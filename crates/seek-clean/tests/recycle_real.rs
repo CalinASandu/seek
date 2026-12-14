@@ -94,6 +94,8 @@ fn real_put_back_restores_to_its_folder() {
         left_reason: None,
         put_back_ms: None,
         needs_admin: false,
+        deleted: false,
+        run: None,
     };
     let result = put_back(&entry, &ShellBin { owner: 0 });
     assert!(
@@ -633,4 +635,38 @@ fn real_bin_size_counts_a_moved_item_straight_away() {
     }
     result.expect("recycle");
     assert!(after - before >= size as i64, "the bin size lags: rose {} for a {size} byte file", after - before);
+}
+
+#[test]
+#[ignore]
+fn real_purge_empties_only_its_own_matching_item() {
+    use seek_clean::autoclean::purge;
+    use seek_clean::history::{now_ms, Entry};
+    use seek_clean::model::Why;
+
+    let dir = fixed_temp_dir();
+    let file: PathBuf = dir.path().join(format!("seek-purge-{}.txt", std::process::id()));
+    let body = b"seek auto-clean: recycled, then emptied from the bin";
+    std::fs::write(&file, body).unwrap();
+    let report = recycle_one(&file).expect("recycle_one");
+    let bin = report.bin_location().expect("sink gave no new location").to_string();
+    let entry = Entry {
+        id: "real-purge".into(),
+        time_ms: now_ms(),
+        original_path: file.to_string_lossy().into_owned(),
+        size: body.len() as u64,
+        why: Why::Clutter,
+        bin_path: Some(bin.clone()),
+        left_reason: None,
+        put_back_ms: None,
+        needs_admin: false,
+        deleted: false,
+        run: Some("run-1".into()),
+    };
+    let wrong = Entry { size: entry.size + 1, ..entry.clone() };
+    assert!(purge(&wrong).is_err(), "a size the bin's record doesn't say is refused");
+    assert!(seek_clean::recycle::in_bin(&bin));
+    assert_eq!(purge(&entry), Ok(()));
+    assert!(!seek_clean::recycle::in_bin(&bin), "the bin still lists {bin}");
+    assert!(!Path::new(&bin).exists());
 }

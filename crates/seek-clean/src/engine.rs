@@ -86,6 +86,9 @@ struct Checked<'a> {
 
 enum Step {
     Moved(String),
+    Deleted,
+    /// Left in place (a delete for good that couldn't finish), for this reason as written.
+    Kept(String),
     Stayed(String),
     Stop(String),
 }
@@ -97,6 +100,8 @@ enum Exec {
     /// Needs admin: queued for the elevator, on this drive.
     Admin(String),
     Moved(String),
+    /// Deleted for good (Windows-level clutter only).
+    Deleted,
     /// Not confirmed in the Recycle Bin and no longer verifiably whole: everything after stops.
     Stop(String),
 }
@@ -226,6 +231,11 @@ impl Engine {
                     let s = ReviewItem::seed(text(path), Why::StaleData, false, None, None, vec![]);
                     self.add(&mut built, s, &ctx);
                 }
+                Candidate::Item { path, why, is_dir, level, reasons } => {
+                    // Only Smart suggestions' kinds come this way.
+                    let why = if matches!(why, Why::Clutter | Why::Forgotten) { why } else { Why::Forgotten };
+                    self.add(&mut built, ReviewItem::seed(text(path), why, is_dir, None, level, reasons), &ctx);
+                }
                 Candidate::LinkedPc { path } => {
                     let mut item = ReviewItem::seed(path, Why::Duplicate, false, None, None, vec![]);
                     item.id = built.len() as u32;
@@ -253,7 +263,7 @@ impl Engine {
         let (mut lock, needs_admin, _) = self.judge(path, item.why, &stat, ctx);
         // A folder candidate is a folder with a folder's purpose; a file candidate is a file.
         let right_kind = stat.is_dir == item.is_dir
-            && (!item.is_dir || matches!(item.why, Why::Leftover | Why::Uninstall));
+            && (!item.is_dir || matches!(item.why, Why::Leftover | Why::Uninstall | Why::Clutter));
         if !right_kind {
             lock = lock.or(Some(Lock::UnsupportedPath));
         }
@@ -294,6 +304,19 @@ impl Engine {
         if lock.is_none() && real.is_none() {
             lock = Some(Lock::UnsupportedPath); // exists but can't be located: fail closed
         }
+        // Deleted for good only when every spelling is inside an admin catalog folder: a junction
+        // in `C:\Windows\Temp` must not carry a delete anywhere else.
+        let in_admin = |s: &&str| self.places.in_admin_clutter(s);
+        let admin_clutter = why == Why::Clutter && spell.iter().all(in_admin);
+        if lock.is_none() && why == Why::Clutter && !admin_clutter && spell.iter().any(in_admin) {
+            lock = Some(Lock::UnsupportedPath);
+        }
+        // Clutter is what an app keeps in its own folders: never your profile's folders or a whole
+        // app's folder in AppData, whatever a catalog base (a wrong %TEMP%) resolved to.
+        let user_folder = |s: &&str| self.places.is_profile_or_known_folder(s) || self.places.is_app_data_child(s);
+        if lock.is_none() && why == Why::Clutter && spell.iter().any(user_folder) {
+            lock = Some(Lock::AppData);
+        }
         if lock.is_none() && st.is_dir && spell.iter().any(|s| self.places.is_or_contains_place(s))
         {
             lock = Some(Lock::SystemFolder);
@@ -323,7 +346,8 @@ impl Engine {
         // Program Files, and the all-users Start Menu in ProgramData, can't be changed without admin.
         let admin = why == Why::StaleData
             || (matches!(why, Why::Leftover | Why::Uninstall) && spell.iter().any(pf))
-            || (why == Why::Uninstall && spell.iter().any(|s| self.places.in_program_data(s)));
+            || (why == Why::Uninstall && spell.iter().any(|s| self.places.in_program_data(s)))
+            || admin_clutter;
         if lock.is_none() && st.unreadable {
             lock = Some(Lock::Unreadable);
         }
@@ -334,14 +358,17 @@ impl Engine {
             lock = Some(Lock::ReparsePoint);
         }
         let claimed = |p: &Path| self.claims.is_claimed(p).is_some();
+        // A cache is its app's by design: what is in use stays because Windows refuses to move it.
         if lock.is_none()
+            && why != Why::Clutter
             && st.is_dir
             && (claimed(path) || real.as_deref().is_some_and(|r| claimed(Path::new(r))))
         {
             lock = Some(Lock::Claimed);
         }
         let drive: String = real.as_deref().unwrap_or(c).chars().take(2).collect();
-        if lock.is_none() {
+        // A delete for good never touches the Recycle Bin, so its checks don't apply.
+        if lock.is_none() && !admin_clutter {
             let batch = ctx
                 .planned
                 .get(&drive)
@@ -377,6 +404,11 @@ impl Engine {
         ids: &[u32],
         user_protected: &[String],
     ) -> Result<CommitResult, String> {
+        self.commit_as(token, ids, user_protected, None)
+    }
+
+    /// `commit`, with every history entry tagged as removed by auto-clean run `run`.
+    pub fn commit_as(&self, token: &str, ids: &[u32], user_protected: &[String], run: Option<&str>) -> Result<CommitResult, String> {
         let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
         let review = self
             .take(token)
@@ -398,7 +430,7 @@ impl Engine {
             notes.extend(note);
             recorded.extend(moved);
         };
-        keep(self.record(&review, &out, &moved_at, false));
+        keep(self.record(&review, &out, &moved_at, false, run));
         if let Some(e) = self.elevator.as_ref().filter(|_| !admin.is_empty()) {
             run_admin(
                 e.as_ref(),
@@ -408,7 +440,7 @@ impl Engine {
                 &mut stopped,
             );
         }
-        keep(self.record(&review, &out[written..], &HashMap::new(), true));
+        keep(self.record(&review, &out[written..], &HashMap::new(), true, run));
         errors.dedup();
         notes.dedup();
         let history_error = (!errors.is_empty()).then(|| errors.join(" "));
@@ -471,6 +503,11 @@ impl Engine {
                         run.moved_bytes = run.moved_bytes.saturating_add(rec.size);
                         Outcome::Moved { bin_path }
                     }
+                    Exec::Deleted => {
+                        run.moved_at.insert(id, history::now_ms());
+                        run.moved_bytes = run.moved_bytes.saturating_add(rec.size);
+                        Outcome::Deleted
+                    }
                     Exec::Stop(why) => {
                         run.stopped = Some(format!("{} could not be confirmed in the Recycle Bin ({why}). The rest was left untouched.", rec.path));
                         run.out.insert(0, mk(left(DESTROYED)));
@@ -514,6 +551,8 @@ impl Engine {
         }
         match self.recycle_step(rec) {
             Step::Moved(bin_path) => Exec::Moved(bin_path),
+            Step::Deleted => Exec::Deleted,
+            Step::Kept(why) => Exec::Left(why),
             Step::Stayed(why) => Exec::Left(format!("Windows could not move it to the Recycle Bin ({why}), so it was left in place.")),
             Step::Stop(why) => Exec::Stop(why),
         }
@@ -524,7 +563,7 @@ impl Engine {
     /// removal: it comes back as an error text for the result to show. A damaged file that was set
     /// aside is not an error (everything was recorded): it comes back as a note. Returns
     /// `(error, note, moved entries that were written)`.
-    fn record(&self, review: &Review, items: &[ItemOutcome], moved_at: &HashMap<u32, i64>, by_admin: bool) -> (Option<String>, Option<String>, Vec<Recorded>) {
+    fn record(&self, review: &Review, items: &[ItemOutcome], moved_at: &HashMap<u32, i64>, by_admin: bool, run: Option<&str>) -> (Option<String>, Option<String>, Vec<Recorded>) {
         let Some(history) = self.history.as_ref() else {
             return (None, None, Vec::new());
         };
@@ -537,6 +576,7 @@ impl Engine {
             .map(|i| {
                 let (bin_path, left_reason) = match &i.outcome {
                     Outcome::Moved { bin_path } => (Some(bin_path.clone()), None),
+                    Outcome::Deleted => (None, None),
                     Outcome::Left { reason } => (None, Some(reason.clone())),
                 };
                 history::Entry {
@@ -549,6 +589,8 @@ impl Engine {
                     bin_path,
                     left_reason,
                     put_back_ms: None,
+                    deleted: i.outcome == Outcome::Deleted,
+                    run: run.map(String::from),
                 }
             })
             .collect();
@@ -577,6 +619,17 @@ impl Engine {
     /// Anything else may have been destroyed, and the caller stops everything.
     fn recycle_step(&self, rec: &ReviewItem) -> Step {
         let path = Path::new(&rec.path);
+        // Windows-level clutter is deleted for good (agreed with the user): Windows owns it and
+        // makes it again. Decided by where it is, never by anything the caller says.
+        if rec.why == Why::Clutter && spellings(path).iter().any(|s| self.places.in_admin_clutter(s)) {
+            if !spellings(path).iter().all(|s| self.places.in_admin_clutter(s)) {
+                return Step::Kept("It leads outside the Windows folder it was listed in, so it was left in place.".into());
+            }
+            return match crate::recycle::delete_for_good(path) {
+                Ok(()) => Step::Deleted,
+                Err(why) => Step::Kept(format!("{why}.")),
+            };
+        }
         let failure = match self.recycler.recycle(path) {
             Ok(bin_path) => return Step::Moved(bin_path),
             Err(e) => e,
