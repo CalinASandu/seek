@@ -613,7 +613,7 @@ fn read_phase(
 
 /// Why this copy can't be removed, if it can't: the protected places first, then the recycle pre-checks.
 fn lock_of(c: &Cand, size: u64, ctx: &Ctx) -> Option<Lock> {
-    lock_for(ctx.places, &c.canon, Why::Duplicate, &ctx.protected).or_else(|| ctx.facts.recycle_block(&c.path, None, size)) // a copy is a file: nothing inside it
+    lock_for(ctx.places, &c.canon, Why::Duplicate, &ctx.protected).or_else(|| ctx.facts.recycle_block(&c.path, None, size, &Default::default())) // a copy is a file: nothing inside it
 }
 
 fn build_group(batch: &Prepared, set: &[usize], id: u32, ctx: &Ctx) -> Option<DupGroup> {
@@ -875,7 +875,7 @@ mod tests {
         fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
             RealFacts.file_id(p)
         }
-        fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, _batch_bytes: u64) -> Option<Lock> {
+        fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, _batch_bytes: u64, _pass: &crate::facts::DriveCache) -> Option<Lock> {
             self.no_bin.contains(p).then_some(Lock::NoRecycleBin)
         }
     }

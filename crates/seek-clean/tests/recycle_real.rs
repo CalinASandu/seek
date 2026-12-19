@@ -457,7 +457,7 @@ fn real_oversized_sparse_file_is_refused_before_the_recycler() {
     let recycler = Arc::new(CountingRecycler(Default::default()));
     let engine = Engine::new(places, recycler.clone(), None, Arc::new(RealFacts), Arc::new(NoClaims));
 
-    let blocked = RealFacts.recycle_block(&file, None, size);
+    let blocked = RealFacts.recycle_block(&file, None, size, &Default::default());
     let prepared = engine.prepare(vec![Candidate::Duplicates { copies: vec![file.clone()] }], &[]);
     let lock = prepared.items.first().map(|i| i.lock);
     let committed = engine.commit(&prepared.token, &[0], &[]);

@@ -42,6 +42,7 @@ export function SuggestionsTab({ ctl, onReview, onUninstall, notify }: Props) {
   const data = useStore(ctl.sugg, (s) => s.data);
   const error = useStore(ctl.sugg, (s) => s.error);
   const [ticked, setTicked] = useState<ReadonlySet<number>>(new Set());
+  const [tickedKinds, setTickedKinds] = useState<ReadonlySet<string>>(new Set());
   const prot = useStore(ctl.protect, (p) => p);
   // Every file row you could remove: not protected and not probably still in use (the totals' rule).
   const pickable = useMemo(
@@ -49,13 +50,11 @@ export function SuggestionsTab({ ctl, onReview, onUninstall, notify }: Props) {
     [data, prot],
   );
 
-  const toggle = (id: number) =>
-    setTicked((s) => {
-      const next = new Set(s);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggle = (id: number) => setTicked((s) => flipped(s, id));
+  const clear = () => {
+    setTicked(new Set());
+    setTickedKinds(new Set());
+  };
   const reload = () => ctl.loadSuggestions();
 
   if (status === "error" && !data) {
@@ -82,6 +81,8 @@ export function SuggestionsTab({ ctl, onReview, onUninstall, notify }: Props) {
   }
 
   const creep = data.creep.filter((k) => k.size > 0);
+  const items = creep.reduce((n, k) => n + k.ids.length, 0) + pickable.length;
+  const bytes = creep.reduce((n, k) => n + k.size, 0) + freeableSize(pickable);
   const empty = creep.length + data.detected.length + data.forgotten.length + data.games.length === 0;
   return (
     <div className="clean-panel-inner">
@@ -91,25 +92,31 @@ export function SuggestionsTab({ ctl, onReview, onUninstall, notify }: Props) {
             Seek found nothing that builds up, looks like a cache, or looks forgotten.
           </Placeholder>
         )}
-        {pickable.length > 0 && (
+        {items > 0 && (
           <div className="cl-toolbar">
             <span className="cl-toolbar-note tnum">
-              {pluralize(pickable.length, "file")} you could remove, {formatSize(freeableSize(pickable))}. Nothing goes until you review it.
+              {pluralize(items, "item")} you could remove, {formatSize(bytes)}. Nothing goes until you review it.
             </span>
-            <button className="link-btn" onClick={() => setTicked(new Set(pickable.map((r) => r.id)))}>
-              Select all files
+            <button
+              className="link-btn"
+              onClick={() => {
+                setTicked(new Set(pickable.map((r) => r.id)));
+                setTickedKinds(new Set(creep.map((k) => k.kind)));
+              }}
+            >
+              Select all
             </button>
           </div>
         )}
         {creep.length > 0 && (
-          <Section title="Builds up by itself" rows={creep} note="Windows and your apps make these on their own and make them again when they need them.">
+          <Section title="Builds up by itself" rows={creep} note={`Windows and your apps make these on their own and make them again when they need them. ${FOR_GOOD}.`}>
             {creep.map((k) => (
-              <KindLine key={k.kind} row={k} ctl={ctl} notify={notify} onReview={() => onReview({ request: { kind: "suggestions", ids: k.ids }, picked: null, contents: new Map(), after: reload })} />
+              <KindLine key={k.kind} row={k} ctl={ctl} notify={notify} ticked={tickedKinds.has(k.kind)} onToggle={() => setTickedKinds((s) => flipped(s, k.kind))} onReview={() => onReview({ request: { kind: "suggestions", ids: k.ids }, picked: null, contents: new Map(), after: reload })} />
             ))}
           </Section>
         )}
         {data.detected.length > 0 && (
-          <Section title="Looks like a cache" rows={data.detected} note="Folders named like caches or logs that no known kind covers. Look inside before you remove one.">
+          <Section title="Looks like a cache" rows={data.detected} note={`Folders named like caches or logs that no known kind covers. Look inside before you remove one. ${FOR_GOOD}.`}>
             {data.detected.map((r) => (
               <SugLine key={r.id} row={r} ctl={ctl} ticked={ticked.has(r.id)} onToggle={() => toggle(r.id)} />
             ))}
@@ -127,7 +134,7 @@ export function SuggestionsTab({ ctl, onReview, onUninstall, notify }: Props) {
         )}
         {data.windowsExtras.length > 0 && <Extras rows={data.windowsExtras} notify={notify} />}
       </div>
-      <PickBar data={data} ticked={ticked} onClear={() => setTicked(new Set())} onReview={onReview} reload={reload} />
+      <PickBar data={data} ticked={ticked} tickedKinds={tickedKinds} onClear={clear} onReview={onReview} reload={reload} />
     </div>
   );
 }
@@ -150,7 +157,7 @@ function Section({ title, rows, note, children }: { title: string; rows: { size:
 }
 
 /** One catalog kind: what it is, how much, its Auto-clean switch and a review of all its items. */
-function KindLine({ row, ctl, notify, onReview }: { row: KindRow; ctl: CleanController; notify: Props["notify"]; onReview: () => void }) {
+function KindLine({ row, ctl, notify, ticked, onToggle, onReview }: { row: KindRow; ctl: CleanController; notify: Props["notify"]; ticked: boolean; onToggle: () => void; onReview: () => void }) {
   const [open, setOpen] = useState(false);
   const auto = useStore(ctl.auto, (a) => a);
   const on = !!auto?.kinds.includes(row.kind);
@@ -164,6 +171,7 @@ function KindLine({ row, ctl, notify, onReview }: { row: KindRow; ctl: CleanCont
     <li className="cl-row sg-row" data-key={row.kind}>
       <div className="cl-row-inner">
         <div className="sg-line">
+          <Tick checked={ticked} label={`Select ${row.name}`} onChange={onToggle} />
           <button className="cl-head sg-head" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
             <ChevronRight size={14} className="chev" aria-hidden="true" />
             <span className="cl-main">
@@ -172,7 +180,6 @@ function KindLine({ row, ctl, notify, onReview }: { row: KindRow; ctl: CleanCont
                 {row.needsAdmin && <Shielded />}
               </span>
               <span className="sg-about">{row.about}</span>
-              {row.needsAdmin && <span className="sg-forgood">{FOR_GOOD}</span>}
             </span>
           </button>
           <span className="lf-size tnum">{formatSize(row.size)}</span>
@@ -310,23 +317,32 @@ function Extras({ rows, notify }: { rows: ExtraRow[]; notify: Props["notify"] })
 function PickBar({
   data,
   ticked,
+  tickedKinds,
   onClear,
   onReview,
   reload,
 }: {
   data: Suggestions;
   ticked: ReadonlySet<number>;
+  tickedKinds: ReadonlySet<string>;
   onClear: () => void;
   onReview: (s: SheetSpec) => void;
   reload: () => void;
 }) {
-  const picked = useMemo(() => [...data.detected, ...data.forgotten].filter((r) => ticked.has(r.id)), [data, ticked]);
+  const picked = useMemo(
+    () => [
+      ...data.creep.filter((k) => k.size > 0 && tickedKinds.has(k.kind)).map((k) => ({ ids: k.ids, size: k.size })),
+      ...[...data.detected, ...data.forgotten].filter((r) => ticked.has(r.id)).map((r) => ({ ids: [r.id], size: r.size })),
+    ],
+    [data, ticked, tickedKinds],
+  );
   if (picked.length === 0) return null;
+  const ids = picked.flatMap((p) => p.ids);
   const bytes = picked.reduce((s, r) => s + r.size, 0);
   return (
     <SelBar>
       <span className="sel-text tnum">
-        {pluralize(picked.length, "item")}, {formatSize(bytes)}
+        {pluralize(ids.length, "item")}, {formatSize(bytes)}
       </span>
       <button className="link-btn" onClick={onClear}>
         Clear
@@ -335,7 +351,7 @@ function PickBar({
         className="btn btn-primary"
         onClick={() =>
           onReview({
-            request: { kind: "suggestions", ids: picked.map((r) => r.id) },
+            request: { kind: "suggestions", ids },
             picked: null,
             contents: new Map(),
             clear: onClear,
@@ -347,4 +363,12 @@ function PickBar({
       </button>
     </SelBar>
   );
+}
+
+/** `s` with `v` added, or taken out if it was there. */
+function flipped<T>(s: ReadonlySet<T>, v: T): ReadonlySet<T> {
+  const next = new Set(s);
+  if (next.has(v)) next.delete(v);
+  else next.add(v);
+  return next;
 }

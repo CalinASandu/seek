@@ -278,16 +278,14 @@ export function SettingsPanel({ settings, version, peers, hub, problem, onChange
   );
 }
 
-/** Auto-clean's switches, how long its Recycle Bin items wait, and when it last ran. */
+/** Auto-clean's switches and when it last ran. */
 function AutoClean({ startWithWindows, onStartWithWindows }: { startWithWindows: boolean; onStartWithWindows: () => void }) {
   const api = useApi();
   const [auto, setAuto] = useState<AutoSettings | null>(null);
-  const [days, setDays] = useState("");
   const [error, setError] = useState<string | null>(null);
   const fail = (e: unknown) => setError(`Auto-clean couldn't be saved. ${e instanceof Error ? e.message : String(e)}`);
   const got = (a: AutoSettings) => {
     setAuto(a);
-    setDays(String(a.emptyAfterDays));
     setError(null);
   };
   useEffect(() => {
@@ -297,17 +295,12 @@ function AutoClean({ startWithWindows, onStartWithWindows }: { startWithWindows:
   if (!auto) return null;
   const save = (kinds: string[], d: number) => api.autocleanSet(kinds, d).then(got, fail);
   const flip = (id: string) => void save(auto.kinds.includes(id) ? auto.kinds.filter((k) => k !== id) : [...auto.kinds, id], auto.emptyAfterDays);
-  const saveDays = () => {
-    const d = Math.round(Number(days));
-    if (Number.isFinite(d) && d >= 1 && d <= 365 && d !== auto.emptyAfterDays) void save(auto.kinds, d);
-    else setDays(String(auto.emptyAfterDays));
-  };
   return (
     <section className="setting-group" aria-labelledby="set-auto">
       <h3 id="set-auto">Auto-clean</h3>
       <p className="setting-desc">
         Seek removes the kinds you switch on once a week while you're away from the PC, and daily when the system drive is
-        nearly full. They go to the Recycle Bin first. {auto.lastRunMs > 0 ? `Last ran ${formatRelative(auto.lastRunMs)}.` : "It hasn't run yet."}
+        nearly full. They're deleted for good, not moved to the Recycle Bin. {auto.lastRunMs > 0 ? `Last ran ${formatRelative(auto.lastRunMs)}.` : "It hasn't run yet."}
       </p>
       <div className="auto-list">
         {auto.choices.map((c) => (
@@ -324,27 +317,6 @@ function AutoClean({ startWithWindows, onStartWithWindows }: { startWithWindows:
             </button>
           </div>
         ))}
-      </div>
-      <div className="setting-row">
-        <label className="setting-name" htmlFor="auto-days">
-          Empty from the Recycle Bin after
-        </label>
-        <span className="auto-days">
-          <span className="field">
-          <input
-            id="auto-days"
-            className="tnum"
-            type="number"
-            min={1}
-            max={365}
-            value={days}
-            onChange={(e) => setDays(e.target.value)}
-            onBlur={saveDays}
-            onKeyDown={(e) => e.key === "Enter" && saveDays()}
-          />
-          </span>
-          days
-        </span>
       </div>
       {!startWithWindows && auto.kinds.length > 0 && (
         <div className="setting-row">

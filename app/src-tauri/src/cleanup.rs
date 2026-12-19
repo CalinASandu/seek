@@ -1065,7 +1065,21 @@ impl CleanState {
     /// `run` tags every history entry as auto-clean's (`None` = the user's own removal).
     pub(crate) fn commit(&self, core: &Core, token: &str, ids: &[u32], protected: &[String], run: Option<&str>) -> Result<CommitResult, String> {
         let _flying = self.begin()?;
-        let result = core.engine.commit_as(token, ids, protected, run)?;
+        // The window's progress bar: at most one message every 100 ms, and always the last one.
+        let emit = self.emitter();
+        let last = Mutex::new(None::<Instant>);
+        let tell = |p: seek_clean::model::Removing| {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if p.done < p.total && last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+                return;
+            }
+            *last = Some(Instant::now());
+            if let Ok(serde_json::Value::Object(mut v)) = serde_json::to_value(&p) {
+                v.insert("type".into(), "removing".into());
+                emit(serde_json::Value::Object(v));
+            }
+        };
+        let result = core.engine.commit_with(token, ids, protected, run, &tell)?;
         let moved: Vec<String> = result.items.iter().filter(|i| i.outcome.removed()).map(|i| i.path.clone()).collect();
         if !moved.is_empty() {
             self.shared.prune(&moved, &downloads_like());

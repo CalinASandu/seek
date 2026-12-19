@@ -839,17 +839,23 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       const recorded: Recorded[] = [];
       const movedPaths: string[] = [];
       let movedBytes = 0;
-      for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
-        const it = rev.items.find((i) => i.id === id)!;
+      const chosen = [...new Set(ids)].sort((a, b) => a - b).map((id) => rev.items.find((i) => i.id === id)!);
+      const totalBytes = chosen.reduce((s, i) => s + i.size, 0);
+      let doneBytes = 0;
+      for (const [n, it] of chosen.entries()) {
+        const id = it.id;
+        emit({ type: "removing", done: n, total: chosen.length, doneBytes, totalBytes, current: it.path });
+        if (simulate) await sleep(400);
+        doneBytes += it.size;
         const reason = it.lock !== null ? ENGINE_REASON[it.lock] : isProtected(it.path) ? ENGINE_REASON.protected : (STAYS[it.path] ?? null);
         const entryId = `h-${nextHistory++}`;
         if (reason) {
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "left", reason } });
           entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: null, leftReason: reason, putBackMs: null, needsAdmin: false });
-        } else if (it.why === "clutter" && it.needsAdmin) {
-          // Windows-level clutter is deleted for good, never to the Recycle Bin
+        } else if (it.why === "clutter") {
+          // Caches are deleted for good, never to the Recycle Bin
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "deleted" } });
-          entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: null, leftReason: null, putBackMs: null, needsAdmin: true, deleted: true, run: null });
+          entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: null, leftReason: null, putBackMs: null, needsAdmin: it.needsAdmin, deleted: true, run: null });
           movedBytes += it.size;
           movedPaths.push(it.path);
         } else {
@@ -861,6 +867,7 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
           movedPaths.push(it.path);
         }
       }
+      emit({ type: "removing", done: chosen.length, total: chosen.length, doneBytes, totalBytes, current: "" });
       history = [...entries.reverse(), ...history];
       dropMoved(movedPaths);
       return { items: out, movedBytes, stoppedEarly: null, recorded, historyError: null, historyNote: null };

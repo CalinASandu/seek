@@ -123,7 +123,7 @@ fn job(items: Vec<ReviewItem>) -> ElevatedJob {
 fn reason(o: &ItemOutcome) -> &str {
     match &o.outcome {
         Outcome::Left { reason } => reason,
-        Outcome::Moved { .. } | Outcome::Deleted => panic!("removed: {}", o.path),
+        Outcome::Moved { .. } | Outcome::Deleted { .. } => panic!("removed: {}", o.path),
     }
 }
 

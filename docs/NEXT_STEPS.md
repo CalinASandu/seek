@@ -415,7 +415,14 @@ saved or announced.
 
 ## Next step
 
-**Smart suggestions + auto-clean (2026-12-13/14), uncommitted.** Spec `docs/superpowers/specs/2026-12-13-seek-smart-suggestions-design.md`,
+**Faster reviews, caches deleted for good, progress bar (2026-12-19).** Builds on the entry below and replaces what it says about
+the Recycle Bin. Each drive's bin is asked once per review or removal (`DriveCache`). Caches (`Why::Clutter`) take their size from
+the index, are never walked, and are **deleted for good**, by auto-clean too; forgotten files still go to the bin. A file in use is
+skipped and its program named (`recycle::delete_for_good`); the elevated process uses `delete_strict`, which never reopens paths
+one by one (link swaps). Removal sends `removing` events for the progress bar. "Select all" includes "Builds up by itself".
+**Not run:** the real window, so the 20 s review target and the bar on a big cache (uv, 30 GB) are unmeasured.
+
+**Smart suggestions + auto-clean (2026-12-13/14), committed (`11c61fe`).** Spec `docs/superpowers/specs/2026-12-13-seek-smart-suggestions-design.md`,
 plan `docs/superpowers/plans/2026-12-13-seek-smart-suggestions.md`, ledger with every ruling in
 `.superpowers/sdd/2026-12-13-seek-smart-suggestions/progress.md`. A catalog of kinds that build up by themselves (`seek-clean`
 `catalog.rs`), cache-like folders found by behaviour (`suggest.rs`), forgotten files and Steam games (`games.rs`), and the Windows

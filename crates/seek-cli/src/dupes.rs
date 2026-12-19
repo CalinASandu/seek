@@ -40,8 +40,8 @@ impl FileFacts for Timed {
     fn file_id(&self, path: &Path) -> Option<(u32, u64)> {
         self.inner.file_id(path)
     }
-    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<seek_clean::model::Lock> {
-        timed(&self.block_us, &self.block_n, || self.inner.recycle_block(path, inner_suffix, batch_bytes))
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, pass: &seek_clean::facts::DriveCache) -> Option<seek_clean::model::Lock> {
+        timed(&self.block_us, &self.block_n, || self.inner.recycle_block(path, inner_suffix, batch_bytes, pass))
     }
 }
 

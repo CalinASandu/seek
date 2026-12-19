@@ -715,30 +715,136 @@ pub fn undelete_unchecked(bin_path: &str) -> Result<(), String> {
     })
 }
 
+/// What a delete for good had to leave: files a program holds open (or Windows refused), their
+/// bytes, and the programs holding them (`Blender MCP (mcp-for-blender.exe)`), as far as Windows says.
+#[derive(Debug, Default, PartialEq)]
+pub struct LeftBehind {
+    pub files: u64,
+    pub bytes: u64,
+    pub holders: Vec<String>,
+}
+
 /// Deletes `path` for good, never through a link: a link (a symlink or a junction) is removed
-/// itself, never what it points to. What can't be deleted (in use, refused) stays and the rest
-/// goes; `Err` says how much stayed. For Windows-level clutter only.
-pub fn delete_for_good(path: &Path) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
+/// itself, never what it points to. A file a program holds open stays and everything else goes:
+/// `Ok(None)` when it is all gone, `Ok(Some)` for what stayed. `Err` only when nothing was there or
+/// a lone file couldn't be deleted.
+pub fn delete_for_good(path: &Path) -> Result<Option<LeftBehind>, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| "It was gone already".to_string())?;
-    // Folders, and links to folders, go through std's `remove_dir_all`, which works on handles and
-    // never follows a junction or symlink (it removes the link itself), so nothing can be swapped
-    // under it. It stops at the first file it can't delete; that file and what follows it stay.
-    let gone = if meta.file_attributes() & 0x10 != 0 {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path).or_else(|_| {
-            let mut perm = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perm.set_readonly(false);
-            std::fs::set_permissions(path, perm).and_then(|_| std::fs::remove_file(path))
-        })
-    };
+    let mut stuck = Vec::new();
+    clear(path, &meta, &mut stuck);
+    if stuck.is_empty() && std::fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    if !meta.is_dir() {
+        return Err(match holders(&stuck).first() {
+            Some(who) => format!("{who} is using it"),
+            None => "Windows refused to delete it".into(),
+        });
+    }
+    let bytes = stuck.iter().filter_map(|p| std::fs::symlink_metadata(p).ok()).map(|m| m.len()).sum();
+    Ok(Some(LeftBehind { files: stuck.len() as u64, bytes, holders: holders(&stuck) }))
+}
+
+/// `delete_for_good` for the elevated process: a folder goes only through std's `remove_dir_all`,
+/// which works on handles, so nothing can be swapped for a link under it. It stops at the first file
+/// it can't delete; that file and what follows it stay, and `Err` says so.
+pub fn delete_strict(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "It was gone already".to_string())?;
+    let is_dir = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x10 != 0;
+    let gone = if is_dir { std::fs::remove_dir_all(path) } else { remove_one(path, &meta) };
     match gone {
         Ok(()) => Ok(()),
         Err(_) if std::fs::symlink_metadata(path).is_err() => Ok(()),
-        Err(e) if meta.is_dir() => Err(format!("Windows refused to delete part of it ({e}); what it could delete is gone and the rest stayed")),
+        Err(e) if is_dir => Err(format!("Windows refused to delete part of it ({e}); what it could delete is gone and the rest stayed")),
         Err(e) => Err(format!("Windows refused to delete it ({e})")),
+    }
+}
+
+/// Deletes one file, a read-only one too.
+fn remove_one(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|_| {
+        let mut perm = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(path, perm).and_then(|_| std::fs::remove_file(path))
+    })
+}
+
+/// Deletes what is at `path`, collecting the files that wouldn't go. A folder first goes through
+/// std's `remove_dir_all`, which works on handles and never follows a junction or symlink. It stops
+/// at the first file it can't delete; only then is the folder gone into, entry by entry, so one
+/// file in use doesn't keep the rest. A link is removed itself, never followed.
+fn clear(path: &Path, meta: &std::fs::Metadata, stuck: &mut Vec<PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    let attrs = meta.file_attributes();
+    let (is_dir, link) = (attrs & 0x10 != 0, attrs & 0x400 != 0);
+    if is_dir && link {
+        let _ = std::fs::remove_dir(path); // the link only
+    } else if is_dir {
+        if std::fs::remove_dir_all(path).is_ok() {
+            return;
+        }
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            if let Ok(m) = std::fs::symlink_metadata(entry.path()) {
+                clear(&entry.path(), &m, stuck);
+            }
+        }
+        let _ = std::fs::remove_dir(path); // stays while something inside does
+    } else if remove_one(path, meta).is_err() && std::fs::symlink_metadata(path).is_ok() {
+        stuck.push(path.to_path_buf());
+    }
+}
+
+/// The programs holding these files open, from Windows' Restart Manager (the first 64 files).
+fn holders(files: &[PathBuf]) -> Vec<String> {
+    use windows::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, RM_PROCESS_INFO};
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let wide: Vec<Vec<u16>> = files.iter().take(64).map(|p| wide(p)).collect();
+    let names: Vec<PCWSTR> = wide.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+    let mut session = 0u32;
+    let mut key = [0u16; 33];
+    // SAFETY: valid out pointers and buffers; the session is ended below.
+    unsafe {
+        if RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())).0 != 0 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if RmRegisterResources(session, Some(&names), None, None).0 == 0 {
+            let mut list = vec![RM_PROCESS_INFO::default(); 16];
+            let (mut needed, mut count, mut reasons) = (0u32, list.len() as u32, 0u32);
+            if RmGetList(session, &mut needed, &mut count, Some(list.as_mut_ptr()), &mut reasons).0 == 0 {
+                for p in &list[..count as usize] {
+                    let app = String::from_utf16_lossy(&p.strAppName[..p.strAppName.iter().position(|&c| c == 0).unwrap_or(256)]);
+                    let exe = exe_name(p.Process.dwProcessId);
+                    let name = match exe {
+                        Some(e) if !app.is_empty() && !app.eq_ignore_ascii_case(&e) => format!("{app} ({e})"),
+                        Some(e) => e,
+                        None => app,
+                    };
+                    if !name.is_empty() && !found.contains(&name) {
+                        found.push(name);
+                    }
+                }
+            }
+        }
+        let _ = RmEndSession(session);
+        found
+    }
+}
+
+/// `mcp-for-blender.exe` for a running process, if Windows lets us ask.
+fn exe_name(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: the handle is closed below; the buffer and length are valid.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        ok.then(|| Path::new(&String::from_utf16_lossy(&buf[..len as usize])).file_name().map(|n| n.to_string_lossy().into_owned()))?
     }
 }
 
@@ -792,8 +898,8 @@ pub(crate) fn purge_at(bin_path: &Path, original: &str, size: u64, near_ms: i64)
     if !orig.eq_ignore_ascii_case(original) || recorded != size || !deletion_fits(deleted, near_ms) {
         return Err("The Recycle Bin's record of it doesn't match what Seek moved, so it stayed.".into());
     }
-    if present(bin_path) {
-        delete_for_good(bin_path)?;
+    if present(bin_path) && delete_for_good(bin_path)?.is_some() {
+        return Err("Part of it is in use, so it stays in the Recycle Bin for now".into());
     }
     let _ = std::fs::remove_file(&info);
     Ok(())
@@ -801,6 +907,31 @@ pub(crate) fn purge_at(bin_path: &Path, original: &str, size: u64, near_ms: i64)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_for_good_goes_past_a_file_in_use_and_names_who_holds_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        for f in ["a\\1.bin", "a\\2.bin", "b\\held.bin", "b\\3.bin", "z\\4.bin"] {
+            let p = cache.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"12345").unwrap();
+        }
+        // Held with no sharing at all, as a running program holds its own files.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(cache.join("b\\held.bin")).unwrap();
+        let left = super::delete_for_good(&cache).unwrap().expect("one file stays");
+        assert_eq!((left.files, left.bytes), (1, 5));
+        assert!(cache.join("b\\held.bin").exists());
+        for gone in ["a", "b\\3.bin", "z"] {
+            assert!(!cache.join(gone).exists(), "{gone} went although a file before it was in use");
+        }
+        let me = std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().to_lowercase();
+        assert!(left.holders.iter().any(|h| h.to_lowercase().contains(&me)), "{:?} should name {me}", left.holders);
+        drop(held);
+        assert!(super::delete_for_good(&cache).unwrap().is_none(), "once it is closed the rest goes");
+        assert!(!cache.exists());
+    }
+
     use crate::paths::is_plain_drive_path;
     use super::{bounded, failure_text, matches_original, recycle_one, restore_each, Job, PUT_BACK_STUCK, STILL_WAITING};
     use std::path::{Path, PathBuf};

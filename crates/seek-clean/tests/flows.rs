@@ -226,7 +226,9 @@ fn auto_clean_run_tags_every_entry_then_empties_only_its_own() {
     for p in mine.iter().chain([&by_hand]) {
         std::fs::write(p, b"seek flows: auto-clean").unwrap();
     }
-    let item = |p: &PathBuf| Candidate::Item { path: p.clone(), why: Why::Clutter, is_dir: false, level: None, reasons: vec![] };
+    // Caches are deleted for good now; items auto-clean put in the bin before that still get emptied,
+    // so these go there as forgotten files.
+    let item = |p: &PathBuf| Candidate::Item { path: p.clone(), why: Why::Forgotten, is_dir: false, size: 0, files: 0, level: None, reasons: vec![] };
 
     let prepared = fl.engine.prepare(mine.iter().map(item).collect(), &[]);
     let ids: Vec<u32> = prepared.items.iter().map(|i| i.id).collect();
@@ -250,4 +252,13 @@ fn auto_clean_run_tags_every_entry_then_empties_only_its_own() {
     let ids: Vec<String> = tagged.iter().map(|e| e.id.clone()).collect();
     fl.history.mark_deleted(&ids).unwrap();
     assert!(fl.history.list().iter().filter(|e| e.run.is_some()).all(|e| e.deleted));
+
+    // A cache in the same kind of run skips the bin.
+    let cache = fl.dir.path().join("flow-cache.tmp");
+    std::fs::write(&cache, b"seek flows: cache").unwrap();
+    let c = Candidate::Item { path: cache.clone(), why: Why::Clutter, is_dir: false, size: 17, files: 1, level: None, reasons: vec![] };
+    let prepared = fl.engine.prepare(vec![c], &[]);
+    fl.engine.commit_as(&prepared.token, &[0], &[], Some("auto-2")).expect("commit cache");
+    let gone = fl.history.list().into_iter().find(|e| e.run.as_deref() == Some("auto-2")).unwrap();
+    assert!(gone.deleted && gone.bin_path.is_none() && !cache.exists(), "{gone:#?}");
 }

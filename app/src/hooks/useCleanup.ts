@@ -181,6 +181,7 @@ export function createCleanController(api: SeekApi): CleanController {
   }
 
   function onEvent(e: Parameters<Parameters<SeekApi["onCleanEvent"]>[0]>[0]) {
+    if (e.type === "removing") return; // a review's removal, not this scan
     if (e.type === "dropped") return release();
     if (e.type === "notice") return void dup.set((cur) => ({ ...cur, notice: e.text }));
     if (e.type === "group") pending.push(e.group);

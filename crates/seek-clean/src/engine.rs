@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::facts::{ClaimCheck, Elevator, FileFacts, Recycler, Stat};
 use crate::history::{self, History};
 use crate::model::{
-    Candidate, CommitResult, ItemOutcome, Level, Lock, Outcome, Prepared, Reason, Recorded, ReviewItem, Why,
+    Candidate, CommitResult, ItemOutcome, Level, Lock, Outcome, Prepared, Reason, Recorded, Removing, ReviewItem, Why,
 };
 use crate::paths::{canon, has_odd_spelling, in_system_store, is_inside, real_location, target_location};
 use crate::protect::{candidate_lock, in_shared_folder, lock_for, uninstall_lock, Places};
@@ -36,6 +36,12 @@ impl ReviewItem {
             && !(s.reparse || s.cloud || s.unreadable)
     }
 
+    /// `matches`, except that a cache changes by itself: for one only its shape counts (the same
+    /// kind of entry, not a link or a cloud file). Its identity is `same_id`'s to check.
+    fn still(&self, s: &Stat) -> bool {
+        if self.why == Why::Clutter { s.is_dir == self.is_dir && !(s.reparse || s.cloud) } else { self.matches(s) }
+    }
+
     /// A candidate before the disk is read: `is_dir` is the shape it is expected to have.
     fn seed(path: String, why: Why, is_dir: bool, group: Option<u32>, level: Option<Level>, reasons: Vec<Reason>) -> ReviewItem {
         ReviewItem { id: 0, path, file_id: None, size: 0, modified_ms: 0, is_dir, files: 1, why, lock: None, needs_admin: false, group, level, reasons }
@@ -43,11 +49,12 @@ impl ReviewItem {
 }
 
 /// Per-call state for judging: the user's protected entries (as written and as they really are,
-/// in `canon` form) and the bytes queued for the admin step on each drive: not in the bin yet, so
-/// the bin's own size does not include them. Moved items are not added; the bin counts them.
+/// in `canon` form), what each drive said about its bin (asked once per call), and the bytes this
+/// call moved or queued for the admin step on each drive: the bin's size was read before them.
 struct Ctx {
     prot: Vec<String>,
     planned: HashMap<String, u64>,
+    drives: crate::facts::DriveCache,
 }
 
 impl Ctx {
@@ -62,6 +69,7 @@ impl Ctx {
         Ctx {
             prot,
             planned: HashMap::new(),
+            drives: Default::default(),
         }
     }
 
@@ -86,7 +94,8 @@ struct Checked<'a> {
 
 enum Step {
     Moved(String),
-    Deleted,
+    /// Deleted for good; what a program held open stayed.
+    Deleted(Option<crate::recycle::LeftBehind>),
     /// Left in place (a delete for good that couldn't finish), for this reason as written.
     Kept(String),
     Stayed(String),
@@ -99,9 +108,10 @@ enum Exec {
     Left(String),
     /// Needs admin: queued for the elevator, on this drive.
     Admin(String),
-    Moved(String),
-    /// Deleted for good (Windows-level clutter only).
-    Deleted,
+    /// Moved to the Recycle Bin (its bin path), from this drive.
+    Moved(String, String),
+    /// Deleted for good (caches only); what a program held open stayed.
+    Deleted(Option<crate::recycle::LeftBehind>),
     /// Not confirmed in the Recycle Bin and no longer verifiably whole: everything after stops.
     Stop(String),
 }
@@ -148,6 +158,46 @@ pub struct Engine {
     serial: Mutex<()>,
     /// Where each commit is written down (the window's engine only; never the elevated process's).
     history: Option<Arc<History>>,
+}
+
+/// `40 MB`, as the window writes sizes.
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut v, mut u) = (bytes as f64, 0);
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    match u {
+        0 => format!("{bytes} B"),
+        _ if v < 10.0 => format!("{v:.1} {}", UNITS[u]).replace(".0 ", " "),
+        _ => format!("{} {}", v.round(), UNITS[u]),
+    }
+}
+
+/// Told how far a removal has got (`Removing`).
+pub type Progress<'a> = dyn Fn(Removing) + Sync + 'a;
+
+/// Until `stop`, tells `freed` how much space the drive at `root` gained, every quarter second.
+fn watch_freed(root: &str, stop: &std::sync::atomic::AtomicBool, freed: impl Fn(u64)) {
+    let Some(start) = crate::facts::free_bytes(root) else { return };
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(now) = crate::facts::free_bytes(root) {
+            freed(now.saturating_sub(start));
+        }
+    }
+}
+
+/// "12 files (40 MB) stayed: Blender MCP (mcp-for-blender.exe) is using them. Close it and remove
+/// the rest again."
+fn kept_text(l: &crate::recycle::LeftBehind) -> String {
+    let what = format!("{} ({})", if l.files == 1 { "1 file".to_string() } else { format!("{} files", l.files) }, size_text(l.bytes));
+    match l.holders.as_slice() {
+        [] => format!("{what} stayed: Windows wouldn't delete them. Remove the rest again later."),
+        [one] => format!("{what} stayed: {one} is using them. Close it and remove the rest again."),
+        many => format!("{what} stayed: {} are using them. Close them and remove the rest again.", many.join(", ")),
+    }
 }
 
 impl Engine {
@@ -231,10 +281,13 @@ impl Engine {
                     let s = ReviewItem::seed(text(path), Why::StaleData, false, None, None, vec![]);
                     self.add(&mut built, s, &ctx);
                 }
-                Candidate::Item { path, why, is_dir, level, reasons } => {
+                Candidate::Item { path, why, is_dir, size, files, level, reasons } => {
                     // Only Smart suggestions' kinds come this way.
                     let why = if matches!(why, Why::Clutter | Why::Forgotten) { why } else { Why::Forgotten };
-                    self.add(&mut built, ReviewItem::seed(text(path), why, is_dir, None, level, reasons), &ctx);
+                    let mut seed = ReviewItem::seed(text(path), why, is_dir, None, level, reasons);
+                    // A cache is not walked: what the index says is what the sheet shows.
+                    (seed.size, seed.files) = (size, u32::try_from(files).unwrap_or(u32::MAX));
+                    self.add(&mut built, seed, &ctx);
                 }
                 Candidate::LinkedPc { path } => {
                     let mut item = ReviewItem::seed(path, Why::Duplicate, false, None, None, vec![]);
@@ -257,7 +310,7 @@ impl Engine {
     /// Reads the disk for one seeded candidate and judges it. A candidate that is gone is dropped.
     fn add(&self, built: &mut Vec<ReviewItem>, mut item: ReviewItem, ctx: &Ctx) {
         let path = Path::new(&item.path);
-        let Some(stat) = self.facts.stat(path) else {
+        let Some(stat) = self.look(path, item.why) else {
             return;
         };
         let (mut lock, needs_admin, _) = self.judge(path, item.why, &stat, ctx);
@@ -269,10 +322,11 @@ impl Engine {
         }
         item.file_id = self.facts.file_id(path);
         item.id = built.len() as u32;
-        item.size = stat.size;
+        if item.why != Why::Clutter {
+            (item.size, item.files) = (stat.size, stat.files);
+        }
         item.modified_ms = stat.modified_ms;
         item.is_dir = stat.is_dir;
-        item.files = stat.files;
         item.lock = lock;
         item.needs_admin = needs_admin;
         built.push(item);
@@ -367,15 +421,15 @@ impl Engine {
             lock = Some(Lock::Claimed);
         }
         let drive: String = real.as_deref().unwrap_or(c).chars().take(2).collect();
-        // A delete for good never touches the Recycle Bin, so its checks don't apply.
-        if lock.is_none() && !admin_clutter {
+        // A cache is deleted for good, never through the Recycle Bin, so its checks don't apply.
+        if lock.is_none() && why != Why::Clutter {
             let batch = ctx
                 .planned
                 .get(&drive)
                 .copied()
                 .unwrap_or(0)
                 .saturating_add(st.size);
-            lock = self.facts.recycle_block(path, st.longest_inner, batch);
+            lock = self.facts.recycle_block(path, st.longest_inner, batch, &ctx.drives);
         }
         (lock, admin, drive)
     }
@@ -409,6 +463,11 @@ impl Engine {
 
     /// `commit`, with every history entry tagged as removed by auto-clean run `run`.
     pub fn commit_as(&self, token: &str, ids: &[u32], user_protected: &[String], run: Option<&str>) -> Result<CommitResult, String> {
+        self.commit_with(token, ids, user_protected, run, &|_| {})
+    }
+
+    /// `commit_as`, telling `progress` how far it has got.
+    pub fn commit_with(&self, token: &str, ids: &[u32], user_protected: &[String], run: Option<&str>, progress: &Progress<'_>) -> Result<CommitResult, String> {
         let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
         let review = self
             .take(token)
@@ -417,7 +476,7 @@ impl Engine {
         if sel.iter().any(|id| !review.contains_key(id)) {
             return Err("Some of these items were not part of the review.".into());
         }
-        let Run { mut out, mut moved_bytes, mut stopped, admin, moved_at } = self.run(&review, &sel, user_protected);
+        let Run { mut out, mut moved_bytes, mut stopped, admin, moved_at } = self.run(&review, &sel, user_protected, progress);
 
         // What this process moved is written down before the admin prompt: a Quit while that is
         // open still keeps it. The admin items are written when the answer comes back.
@@ -463,13 +522,13 @@ impl Engine {
         let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
         let review: Review = items.into_iter().map(|i| (i.id, i)).collect();
         let sel: BTreeSet<u32> = review.keys().copied().collect();
-        let run = self.run(&review, &sel, user_protected);
+        let run = self.run(&review, &sel, user_protected, &|_| {});
         CommitResult { items: run.out, moved_bytes: run.moved_bytes, stopped_early: run.stopped, recorded: Vec::new(), history_error: None, history_note: None }
     }
 
     /// Goes through the chosen items in id order, each through `execute`. Items inside a chosen
     /// folder, and everything after an unconfirmed removal, stay.
-    fn run(&self, review: &Review, sel: &BTreeSet<u32>, user_protected: &[String]) -> Run {
+    fn run(&self, review: &Review, sel: &BTreeSet<u32>, user_protected: &[String], progress: &Progress<'_>) -> Run {
         let spell: HashMap<u32, Vec<String>> = sel.iter().map(|id| (*id, spellings(Path::new(&review[id].path)))).collect();
         let dirs: Vec<u32> = sel.iter().copied().filter(|i| review[i].is_dir).collect();
         let inner: HashSet<u32> = sel
@@ -481,16 +540,37 @@ impl Engine {
         let mut ctx = Ctx::new(user_protected);
         let mut stayed: HashSet<u32> = HashSet::new();
         let mut run = Run { out: Vec::new(), moved_bytes: 0, stopped: None, admin: Vec::new(), moved_at: HashMap::new() };
+        let total_bytes = sel.iter().map(|id| review[id].size).fold(0u64, u64::saturating_add);
+        let (mut done, mut done_bytes) = (0u32, 0u64);
+        let tell = |done, done_bytes, current: &str| {
+            progress(Removing { done, total: sel.len() as u32, done_bytes, total_bytes, current: current.to_string() })
+        };
         for &id in sel {
             let rec = &review[&id];
-            let mk = |outcome| ItemOutcome { id, path: rec.path.clone(), size: rec.size, outcome };
+            tell(done, done_bytes, &rec.path);
+            let before = (done, done_bytes);
+            done += 1;
+            done_bytes = done_bytes.saturating_add(rec.size);
+            let mut freed = rec.size;
+            let mk = |outcome, size| ItemOutcome { id, path: rec.path.clone(), size, outcome };
             let left = |reason: &str| Outcome::Left { reason: reason.into() };
             let outcome = if run.stopped.is_some() {
                 left(STOPPED)
             } else if inner.contains(&id) {
                 left(NESTED)
             } else {
-                match self.execute(&plan, &stayed, id, &ctx) {
+                // Deleting a big cache takes a while: the drive's free space says how far it got.
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let root: String = rec.path.chars().take(3).collect();
+                let exec = std::thread::scope(|s| {
+                    if rec.why == Why::Clutter && rec.size > 0 {
+                        s.spawn(|| watch_freed(&root, &stop, |freed| tell(before.0, before.1 + freed.min(rec.size), &rec.path)));
+                    }
+                    let e = self.execute(&plan, &stayed, id, &ctx);
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    e
+                });
+                match exec {
                     Exec::Left(reason) => left(&reason),
                     Exec::Admin(drive) => {
                         ctx.plan(&drive, rec.size);
@@ -498,19 +578,21 @@ impl Engine {
                         run.admin.push(ReviewItem { level: None, reasons: vec![], group: None, ..rec.clone() });
                         continue;
                     }
-                    Exec::Moved(bin_path) => {
+                    Exec::Moved(bin_path, drive) => {
+                        ctx.plan(&drive, rec.size);
                         run.moved_at.insert(id, history::now_ms());
                         run.moved_bytes = run.moved_bytes.saturating_add(rec.size);
                         Outcome::Moved { bin_path }
                     }
-                    Exec::Deleted => {
+                    Exec::Deleted(left) => {
+                        freed = rec.size.saturating_sub(left.as_ref().map_or(0, |l| l.bytes));
                         run.moved_at.insert(id, history::now_ms());
-                        run.moved_bytes = run.moved_bytes.saturating_add(rec.size);
-                        Outcome::Deleted
+                        run.moved_bytes = run.moved_bytes.saturating_add(freed);
+                        Outcome::Deleted { kept: left.map(|l| kept_text(&l)) }
                     }
                     Exec::Stop(why) => {
                         run.stopped = Some(format!("{} could not be confirmed in the Recycle Bin ({why}). The rest was left untouched.", rec.path));
-                        run.out.insert(0, mk(left(DESTROYED)));
+                        run.out.insert(0, mk(left(DESTROYED), rec.size));
                         continue;
                     }
                 }
@@ -518,8 +600,9 @@ impl Engine {
             if matches!(outcome, Outcome::Left { .. }) {
                 stayed.insert(id);
             }
-            run.out.push(mk(outcome));
+            run.out.push(mk(outcome, freed));
         }
+        tell(done, done_bytes, "");
         run
     }
 
@@ -550,8 +633,8 @@ impl Engine {
             return Exec::Left(NEEDS_ADMIN.into());
         }
         match self.recycle_step(rec) {
-            Step::Moved(bin_path) => Exec::Moved(bin_path),
-            Step::Deleted => Exec::Deleted,
+            Step::Moved(bin_path) => Exec::Moved(bin_path, c.drive),
+            Step::Deleted(left) => Exec::Deleted(left),
             Step::Kept(why) => Exec::Left(why),
             Step::Stayed(why) => Exec::Left(format!("Windows could not move it to the Recycle Bin ({why}), so it was left in place.")),
             Step::Stop(why) => Exec::Stop(why),
@@ -576,7 +659,7 @@ impl Engine {
             .map(|i| {
                 let (bin_path, left_reason) = match &i.outcome {
                     Outcome::Moved { bin_path } => (Some(bin_path.clone()), None),
-                    Outcome::Deleted => (None, None),
+                    Outcome::Deleted { .. } => (None, None),
                     Outcome::Left { reason } => (None, Some(reason.clone())),
                 };
                 history::Entry {
@@ -589,7 +672,7 @@ impl Engine {
                     bin_path,
                     left_reason,
                     put_back_ms: None,
-                    deleted: i.outcome == Outcome::Deleted,
+                    deleted: matches!(i.outcome, Outcome::Deleted { .. }),
                     run: run.map(String::from),
                 }
             })
@@ -619,14 +702,17 @@ impl Engine {
     /// Anything else may have been destroyed, and the caller stops everything.
     fn recycle_step(&self, rec: &ReviewItem) -> Step {
         let path = Path::new(&rec.path);
-        // Windows-level clutter is deleted for good (agreed with the user): Windows owns it and
-        // makes it again. Decided by where it is, never by anything the caller says.
-        if rec.why == Why::Clutter && spellings(path).iter().any(|s| self.places.in_admin_clutter(s)) {
-            if !spellings(path).iter().all(|s| self.places.in_admin_clutter(s)) {
+        // Caches are deleted for good (agreed with the user): their apps make them again, and 30 GB
+        // of cache would fill the Recycle Bin. One listed in a Windows folder must stay inside it.
+        if rec.why == Why::Clutter {
+            let spell = spellings(path);
+            let in_admin = spell.iter().filter(|s| self.places.in_admin_clutter(s)).count();
+            if in_admin != 0 && in_admin != spell.len() {
                 return Step::Kept("It leads outside the Windows folder it was listed in, so it was left in place.".into());
             }
-            return match crate::recycle::delete_for_good(path) {
-                Ok(()) => Step::Deleted,
+            let gone = if self.elevated { crate::recycle::delete_strict(path).map(|_| None) } else { crate::recycle::delete_for_good(path) };
+            return match gone {
+                Ok(left) => Step::Deleted(left),
                 Err(why) => Step::Kept(format!("{why}.")),
             };
         }
@@ -659,8 +745,8 @@ impl Engine {
             return Err(lock_reason(l).into());
         }
         let path = Path::new(&rec.path);
-        let now = self.facts.stat(path).ok_or(GONE)?;
-        if !rec.matches(&now) || !self.same_id(rec) {
+        let now = self.look(path, rec.why).ok_or(GONE)?;
+        if !rec.still(&now) || !self.same_id(rec) {
             return Err(CHANGED.into());
         }
         let (lock, admin, drive) = self.judge(path, rec.why, &now, ctx);
@@ -678,9 +764,15 @@ impl Engine {
         r.file_id.is_some() && self.facts.file_id(Path::new(&r.path)) == r.file_id
     }
 
-    /// Still what review saw: same stat, same file on disk (not swapped for a look-alike).
+    /// Still what review saw (`ReviewItem::still`), the same file on disk (not swapped for a look-alike).
     fn unchanged(&self, r: &ReviewItem) -> bool {
-        self.facts.stat(Path::new(&r.path)).is_some_and(|s| r.matches(&s)) && self.same_id(r)
+        self.look(Path::new(&r.path), r.why).is_some_and(|s| r.still(&s)) && self.same_id(r)
+    }
+
+    /// What the disk says about an item: a cache only at its top (it is never walked, so review
+    /// and removal stay quick on one of 800,000 files); anything else in full.
+    fn look(&self, path: &Path, why: Why) -> Option<Stat> {
+        if why == Why::Clutter { self.facts.stat_top(path) } else { self.facts.stat(path) }
     }
 
     /// Rule 4: another copy of the group must stay, unchanged since review, a different file on

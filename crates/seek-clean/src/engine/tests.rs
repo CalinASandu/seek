@@ -154,7 +154,7 @@ impl FileFacts for Wrap {
     fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(p)
     }
-    fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
+    fn recycle_block(&self, p: &Path, _inner_suffix: Option<usize>, batch_bytes: u64, _pass: &crate::facts::DriveCache) -> Option<Lock> {
         self.batches.lock().unwrap().push(batch_bytes);
         self.block
             .lock()
@@ -261,7 +261,7 @@ fn left(r: &CommitResult, id: u32) -> String {
         .outcome
     {
         Outcome::Left { reason } => reason.clone(),
-        Outcome::Moved { .. } | Outcome::Deleted => panic!("item {id} was removed"),
+        Outcome::Moved { .. } | Outcome::Deleted { .. } => panic!("item {id} was removed"),
     }
 }
 
@@ -903,9 +903,9 @@ fn queued_admin_bytes_count_towards_the_drive_total() {
 }
 
 #[test]
-fn moved_items_are_not_counted_again_but_queued_admin_items_are() {
-    // The bin's own size already includes what was moved; only bytes not yet in the bin
-    // (queued for the admin step) are added by the engine.
+fn moved_and_queued_admin_items_both_count_towards_the_drive_total() {
+    // A commit asks each drive's bin once (asking takes about a second on a full bin), so what it
+    // moved since is added by the engine, like what is queued for the admin step.
     let env = Env::new(true);
     let prep = env.engine.prepare(
         vec![env.folder("pf/one"), env.folder("left/a"), env.folder("left/b")],
@@ -914,9 +914,9 @@ fn moved_items_are_not_counted_again_but_queued_admin_items_are() {
     env.wrap.batches.lock().unwrap().clear();
     let r = env.engine.commit(&prep.token, &[0, 1, 2], &[]).unwrap();
     assert!(is_moved(&r, 1) && is_moved(&r, 2));
-    // "some data" is 9 bytes. pf/one: 9. left/a: 9 + the queued 9. left/b: 9 + the queued 9,
-    // not also the 9 that left/a already moved.
-    assert_eq!(*env.wrap.batches.lock().unwrap(), vec![9, 18, 18]);
+    // "some data" is 9 bytes. pf/one: 9. left/a: 9 + the queued 9. left/b: 9 + the queued 9 + the
+    // 9 that left/a moved.
+    assert_eq!(*env.wrap.batches.lock().unwrap(), vec![9, 18, 27]);
 }
 
 #[test]
@@ -1220,7 +1220,7 @@ mod history;
 // ---- Smart suggestions ------------------------------------------------------------------------------
 
 fn item(p: &Path, why: Why) -> Candidate {
-    Candidate::Item { path: p.to_path_buf(), why, is_dir: p.is_dir(), level: None, reasons: vec![] }
+    Candidate::Item { path: p.to_path_buf(), why, is_dir: p.is_dir(), size: 0, files: 0, level: None, reasons: vec![] }
 }
 
 fn elevated_env() -> (Env, Engine) {
@@ -1240,18 +1240,20 @@ fn admin_clutter_is_deleted_for_good_never_through_a_junction() {
     env.file(r"win\Temp\setup\a.bin", b"aaaa");
     let keep = env.file(r"users\me\docs\precious.txt", b"mine");
     assert!(make_junction(&sub.join("docs"), &env.p(r"users\me\docs")));
-    let prep = engine.prepare(vec![item(&log, Why::Clutter), item(&sub, Why::Clutter)], &[]);
+    let sized = |p: &PathBuf, size| Candidate::Item { path: p.clone(), why: Why::Clutter, is_dir: p.is_dir(), size, files: 1, level: None, reasons: vec![] };
+    let prep = engine.prepare(vec![sized(&log, 3), sized(&sub, 4)], &[]);
     assert!(prep.items.iter().all(|i| i.lock.is_none() && i.needs_admin), "{:?}", prep.items);
     let r = engine.commit(&prep.token, &[0, 1], &[]).unwrap();
-    assert!(r.items.iter().all(|i| i.outcome == Outcome::Deleted), "{:?}", r.items);
+    assert!(r.items.iter().all(|i| i.outcome == Outcome::Deleted { kept: None }), "{:?}", r.items);
     assert!(!log.exists() && !sub.exists());
     assert!(keep.exists(), "what a junction points to is never deleted");
     assert!(env.rec.calls().is_empty(), "nothing went to the Recycle Bin");
-    assert_eq!(r.moved_bytes, 3 + 4);
+    assert_eq!(r.moved_bytes, 3 + 4, "the index's sizes: a cache is never walked");
 }
 
 #[test]
-fn user_clutter_is_recycled_and_a_dir_is_allowed() {
+fn a_cache_is_deleted_for_good_without_admin_and_never_recycled() {
+    // Apps make caches again; recycling 30 GB of one is slow and fills the bin (agreed with the user).
     let env = Env::new(false);
     let cache = env.p(r"users\me\appdata\Chrome\Cache\Cache_Data");
     env.file(r"users\me\appdata\Chrome\Cache\Cache_Data\f_0001", b"cached");
@@ -1259,8 +1261,36 @@ fn user_clutter_is_recycled_and_a_dir_is_allowed() {
     assert_eq!(prep.items[0].lock, None, "{:?}", prep.items[0]);
     assert!(!prep.items[0].needs_admin);
     let r = env.engine.commit(&prep.token, &[0], &[]).unwrap();
-    assert!(is_moved(&r, 0));
-    assert_eq!(env.rec.calls(), [cache]);
+    assert_eq!(r.items[0].outcome, Outcome::Deleted { kept: None }, "{:?}", r.items);
+    assert!(!cache.exists());
+    assert!(env.rec.calls().is_empty(), "nothing went to the Recycle Bin");
+}
+
+#[test]
+fn a_cache_review_takes_its_size_from_the_index_and_goes_even_if_it_changed() {
+    let env = Env::new(false);
+    let cache = env.p(r"users\me\appdata\Razer\Logs");
+    env.file(r"users\me\appdata\Razer\Logs\a.log", b"a");
+    let c = Candidate::Item { path: cache.clone(), why: Why::Clutter, is_dir: true, size: 370_000_000, files: 900, level: None, reasons: vec![] };
+    let prep = env.engine.prepare(vec![c], &[]);
+    assert_eq!((prep.items[0].size, prep.items[0].files), (370_000_000, 900), "the index's numbers, no walk");
+    env.file(r"users\me\appdata\Razer\Logs\b.log", b"written since"); // a cache changes by itself
+    let r = env.engine.commit(&prep.token, &[0], &[]).unwrap();
+    assert_eq!(r.items[0].outcome, Outcome::Deleted { kept: None }, "{:?}", r.items);
+}
+
+#[test]
+fn a_cache_swapped_for_a_link_after_review_is_left_and_what_it_points_to_kept() {
+    let env = Env::new(false);
+    let cache = env.p(r"users\me\appdata\App\Cache");
+    env.file(r"users\me\appdata\App\Cache\x", b"x");
+    let keep = env.file(r"users\me\docs\precious.txt", b"mine");
+    let prep = env.engine.prepare(vec![item(&cache, Why::Clutter)], &[]);
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert!(make_junction(&cache, &env.p(r"users\me\docs")));
+    let r = env.engine.commit(&prep.token, &[0], &[]).unwrap();
+    assert!(matches!(r.items[0].outcome, Outcome::Left { .. }), "{:?}", r.items);
+    assert!(keep.exists());
 }
 
 #[test]
@@ -1315,4 +1345,38 @@ fn clutter_never_takes_a_profile_folder_or_a_whole_app_data_folder() {
     let google = env.p(r"users\me\appdata\Google");
     let prep = env.engine.prepare(vec![item(&docs, Why::Clutter), item(&google, Why::Clutter)], &[]);
     assert!(prep.items.iter().all(|i| i.lock.is_some()), "{:?}", prep.items);
+}
+
+#[test]
+fn a_removal_reports_each_item_as_it_goes() {
+    let env = Env::new(false);
+    let prep = env.engine.prepare(vec![env.folder("left/a"), env.folder("left/b")], &[]);
+    let seen = Mutex::new(Vec::new());
+    let r = env
+        .engine
+        .commit_with(&prep.token, &[0, 1], &[], None, &|p| seen.lock().unwrap().push(p))
+        .unwrap();
+    assert!(is_moved(&r, 0) && is_moved(&r, 1));
+    let seen = seen.into_inner().unwrap();
+    let at = |i: usize| (seen[i].done, seen[i].total, seen[i].done_bytes, seen[i].total_bytes);
+    // "some data" is 9 bytes: each item is announced before it goes, then the end.
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!((at(0), at(1), at(2)), ((0, 2, 0, 18), (1, 2, 9, 18), (2, 2, 18, 18)));
+    assert!(seen[0].current.ends_with('a') && seen[1].current.ends_with('b'));
+}
+
+#[test]
+fn the_admin_step_never_goes_into_a_folder_path_by_path() {
+    // Going past a file in use means reopening paths one by one, and in the elevated process another
+    // program could swap one for a link. There the delete stays on handles and stops at that file.
+    use std::os::windows::fs::OpenOptionsExt;
+    let (env, engine) = elevated_env();
+    let held = env.file(r"win\Temp\setup\a.bin", b"held");
+    let after = env.file(r"win\Temp\setup\z\b.bin", b"after");
+    let prep = engine.prepare(vec![item(&env.p(r"win\Temp\setup"), Why::Clutter)], &[]);
+    let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+    let r = engine.commit(&prep.token, &[0], &[]).unwrap();
+    drop(open);
+    assert!(matches!(r.items[0].outcome, Outcome::Left { .. }), "{:?}", r.items);
+    assert!(held.exists() && after.exists());
 }

@@ -87,7 +87,7 @@ pub struct Suggestions {
 }
 
 fn item(e: &FoundEntry, why: Why) -> Candidate {
-    Candidate::Item { path: PathBuf::from(&e.path), why, is_dir: e.is_dir, level: None, reasons: Vec::new() }
+    Candidate::Item { path: PathBuf::from(&e.path), why, is_dir: e.is_dir, size: e.size, files: e.files, level: None, reasons: Vec::new() }
 }
 
 /// Gives every row an id and keeps the candidate it stands for.
@@ -107,7 +107,8 @@ pub fn listing_of(creep: &[KindRow], detected: &mut [LeftoverRow], forgotten: &m
     for (rows, why, is_dir) in [(detected, Why::Clutter, true), (forgotten, Why::Forgotten, false)] {
         for r in rows.iter_mut() {
             r.id = next_row_id();
-            let c = Candidate::Item { path: PathBuf::from(&r.path), why, is_dir, level: Some(r.level), reasons: r.reasons.clone() };
+            let (size, files) = (r.size, 0);
+            let c = Candidate::Item { path: PathBuf::from(&r.path), why, is_dir, size, files, level: Some(r.level), reasons: r.reasons.clone() };
             listing.insert(r.id, c);
         }
     }

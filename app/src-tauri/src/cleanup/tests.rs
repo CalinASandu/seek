@@ -923,7 +923,7 @@ impl FileFacts for DiskOnly {
     fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(p)
     }
-    fn recycle_block(&self, _: &Path, _: Option<usize>, _: u64) -> Option<Lock> {
+    fn recycle_block(&self, _: &Path, _: Option<usize>, _: u64, _: &seek_clean::facts::DriveCache) -> Option<Lock> {
         None
     }
 }

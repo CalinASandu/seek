@@ -211,6 +211,8 @@ export type CleanEvent =
   | { type: "group"; group: DupGroup }
   | { type: "progress"; checkedBytes: number; totalBytes: number; current: string | null }
   | { type: "done" }
+  /** How far a review's removal has got: before each item, while a cache is deleted, and at the end. */
+  | { type: "removing"; done: number; total: number; doneBytes: number; totalBytes: number; current: string }
   /** The backend let go of the finished results after a long absence: nothing is left to show. */
   | { type: "dropped" }
   /** The whole notice text, sent as soon as it is raised. */
@@ -275,8 +277,8 @@ export interface Prepared {
 }
 
 /** Tagged by `kind`, like the Rust enum. */
-/** `deleted`: gone for good, not to the Recycle Bin (Windows-level clutter only). */
-export type Outcome = { kind: "moved"; binPath: string } | { kind: "deleted" } | { kind: "left"; reason: string };
+/** `deleted`: gone for good, not to the Recycle Bin (caches only); `kept` says what a program held open and stayed. */
+export type Outcome = { kind: "moved"; binPath: string } | { kind: "deleted"; kept?: string } | { kind: "left"; reason: string };
 export interface ItemOutcome {
   id: number;
   path: string;

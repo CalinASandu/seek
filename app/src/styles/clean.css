@@ -289,7 +289,7 @@
 .sg-head { flex: 1; min-width: 0; align-items: flex-start; }
 .sg-head .chev { margin-top: 3px; }
 .sg-about { display: block; margin-top: 2px; font-size: var(--fs-xs); color: var(--muted); line-height: 1.4; white-space: normal; }
-.sg-forgood, .rv-forgood { display: inline-block; margin-top: 3px; font-size: var(--fs-2xs); font-weight: 500; color: light-dark(color-mix(in srgb, var(--warning) 70%, #000), var(--warning)); }
+.rv-forgood { display: inline-block; margin-top: 3px; font-size: var(--fs-2xs); font-weight: 500; color: light-dark(color-mix(in srgb, var(--warning) 70%, #000), var(--warning)); }
 .rv-forgood { margin: 0 0 0 6px; }
 .sg-auto { flex: none; display: flex; align-items: center; gap: 8px; width: 132px; justify-content: flex-end; font-size: var(--fs-xs); color: var(--muted); }
 .sg-auto-off { color: var(--faint); }
@@ -305,3 +305,4 @@
 .sg-extras li + li { box-shadow: inset 0 0.5px 0 var(--border); }
 .sg-extras .lf-size { width: 110px; color: var(--muted); font-size: var(--fs-xs); }
 .sg-storage { margin-left: 12px; }
+.rv-removing { margin-bottom: 10px; }
