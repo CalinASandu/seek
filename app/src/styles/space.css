@@ -51,8 +51,8 @@ button.seg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-off
 /* ---- capacity bar (System Settings › Storage) ---- */
 .capbar { display: flex; flex-direction: column; gap: 7px; }
 .capbar-track { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--fill-quiet); box-shadow: inset 0 0 0 0.5px var(--border); gap: 1.5px; }
-.capbar-seg { display: block; height: 100%; min-width: 2px; transition: width var(--t-spring), opacity 180ms var(--ease-out); }
-.capbar-seg[data-dim="true"] { opacity: 0.3; }
+.capbar-seg { display: block; height: 100%; min-width: 2px; background: var(--seg); transition: width var(--t-spring), background-color 180ms var(--ease-out); }
+.capbar-seg[data-dim="true"] { background: color-mix(in srgb, var(--seg) 30%, transparent); }
 .capbar-seg.is-rest { background: var(--chart-rest); }
 .capbar-caption { display: flex; justify-content: space-between; font-size: var(--fs-xs); color: var(--muted); }
 .capbar-caption strong { color: var(--text); font-weight: 600; }
@@ -61,10 +61,10 @@ button.seg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-off
 .sunburst { position: relative; width: min(100cqw, 100cqh, 560px); aspect-ratio: 1; container-type: inline-size; }
 .sunburst > svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .sb-center > * { flex: none; }
-.sb-arc { stroke: var(--chart-gap); stroke-width: 1.25; stroke-linejoin: round; transition: opacity 180ms var(--ease-out), filter 180ms var(--ease-out); }
+/* Hover fades the fill, never opacity or filter: those give every arc its own GPU layer, seen as flashing light blocks. */
+.sb-arc { stroke: var(--chart-gap); stroke-width: 1.25; stroke-linejoin: round; transition: fill-opacity 180ms var(--ease-out); }
 .sb-arc[data-kind="folder"] { cursor: pointer; }
-.sb-arc[data-dim="true"] { opacity: 0.3; }
-.sb-arc[data-active="true"] { filter: brightness(1.04) saturate(1.06); }
+.sb-arc[data-dim="true"] { fill-opacity: 0.3; }
 .sb-center { position: absolute; inset: 34.5%; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; padding: 0 3cqw; text-align: center; background: var(--surface); transition: background var(--t), transform var(--t); }
 .sb-center.is-up { cursor: pointer; }
 .sb-center.is-up:hover { background: var(--fill-quiet); }

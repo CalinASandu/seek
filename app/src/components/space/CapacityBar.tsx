@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import type { Device } from "../../api/types";
 import { formatSize } from "../../lib/format";
 import type { Arc } from "../../lib/sunburst";
@@ -35,7 +36,7 @@ export function CapacityBar({ device, arcs, indexed, hoverKey: rawHover, onHover
             key={a.key}
             className="capbar-seg"
             data-dim={hoverKey ? String(hoverKey !== a.key && !hoverKey.startsWith(`${a.key}\\`)) : undefined}
-            style={{ width: pct(a.node.bytes), background: fillOf(a, false) }}
+            style={{ width: pct(a.node.bytes), "--seg": fillOf(a, false) } as CSSProperties}
             title={`${itemLabel(a.node)}: ${formatSize(a.node.bytes)}`}
             onPointerEnter={() => onHover(a.key)}
           />

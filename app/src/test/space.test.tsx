@@ -51,7 +51,7 @@ describe("Space view", () => {
     const { user, list } = await openSpace();
     await user.hover(within(list).getByRole("option", { name: /^Users/ }));
     const svg = screen.getByRole("img", { name: /System \(C:\)/ }).closest("svg")!;
-    await waitFor(() => expect(svg.querySelector('[data-key="Users"]')).toHaveAttribute("data-active", "true"));
+    await waitFor(() => expect(svg.querySelector('[data-key="Users"]')).toHaveAttribute("data-dim", "false"));
     expect(svg.querySelector('[data-key="Windows"]')).toHaveAttribute("data-dim", "true");
   });
 
