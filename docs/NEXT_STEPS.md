@@ -1,6 +1,6 @@
 # Seek — Status & Next Steps
 
-_Last updated: 2026-12-10 (v0.2.0 released: Day by day, history and Decimator fixes). Read this first when starting a new session in this repo._
+_Last updated: 2026-12-20 (auto-update built; v0.2.0 is the latest release). Read this first when starting a new session in this repo._
 
 ## Where we are
 
@@ -415,6 +415,22 @@ saved or announced.
 
 ## Next step
 
+**Auto-update (2026-12-20).** `app/src-tauri/src/updates.rs` (`tauri-plugin-updater`), `hooks/useUpdate.ts`,
+`components/UpdateButton.tsx` (status bar, and the "service isn't responding" screen). Checks at start and daily (every 30
+minutes after a failure) against `latest.json` on the newest GitHub release; installs only on click. Only a copy with
+`uninstall.exe` next to it checks, so builds run from this folder never offer an update. A removal in flight finishes first.
+Preview: `pnpm dev` → `/?update`.
+- **Signing key:** `%USERPROFILE%\.tauri\seek.key`, no password, not in the repo. If it is lost, installed copies can't be
+  updated any more: keep a backup. The public half is in `tauri.conf.json`; signatures carry the version (`requireSignedVersion`).
+- **Releasing:** raise the version in the root `Cargo.toml` and `app/src-tauri/tauri.conf.json`, run `.\scripts\build-installer.ps1`,
+  then publish the installer **and `latest.json`** with the `gh release create` line it prints. A release without
+  `latest.json`, a draft or a pre-release offers nothing.
+- **Not run:** a real update from one installed version to the next (admin prompt, service replaced, Seek opens again; declining
+  the prompt keeps Seek and its tray icon). It needs two releases that have the updater.
+
+**Space hover glitch (2026-12-19).** Light blocks while hovering the chart: every wedge got its own GPU layer. Hover now
+fades `fill-opacity` / `background-color`. Never reproduced here, so the user still has to confirm it in the real window.
+
 **Faster reviews, caches deleted for good, progress bar (2026-12-19).** Builds on the entry below and replaces what it says about
 the Recycle Bin. Each drive's bin is asked once per review or removal (`DriveCache`). Caches (`Why::Clutter`) take their size from
 the index, are never walked, and are **deleted for good**, by auto-clean too; forgotten files still go to the bin. A file in use is
@@ -474,7 +490,7 @@ real-bin tests (`--ignored`) for purge and the auto-clean flow. **Not run:** the
    suggestions right under it, so each line ends in a button.
 5. **Linux installers**: Linux has a build for the hub only. The service and app need a Linux port first (named pipes, MFT/USN,
    Recycle Bin are Windows-only), so this is a port, not packaging. Decide the scope before starting.
-- Code signing: the user wants to avoid paid options. The Tauri updater works without a paid certificate (it uses its own key).
+- Code signing: the user wants to avoid paid options. Updates are signed with Seek's own key (see *Auto-update* above).
 
 0. **Space view in the real window (user)** — the release binaries were locked while the session ran:
    elevated: `Stop-Service SeekService`; close the Seek window; `cargo build --release -p seek-service -p seek-cli`;

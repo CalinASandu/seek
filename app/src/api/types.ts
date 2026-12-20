@@ -512,4 +512,8 @@ export interface SeekApi {
   /** Kinds auto-clean may not take are dropped; returns what was saved. */
   autocleanSet(kinds: string[], emptyAfterDays: number): Promise<AutoSettings>;
   openStorageSettings(): Promise<void>;
+  /** The newer version that is out, or null. Always null for a copy the installer didn't put there. */
+  updateCheck(): Promise<string | null>;
+  /** Downloads and installs it; Seek closes and opens again. Settles only when that failed. */
+  updateInstall(onProgress: (percent: number) => void): Promise<void>;
 }

@@ -1060,6 +1060,11 @@ impl CleanState {
         true
     }
 
+    /// The update that `finish_in_flight` made way for didn't start: removals are allowed again.
+    pub fn keep_running(&self) {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).quitting = false;
+    }
+
     /// Removes the chosen items of a review, then takes what was moved out of the results so it
     /// cannot come back through `clean_scan_state`.
     /// `run` tags every history entry as auto-clean's (`None` = the user's own removal).

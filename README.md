@@ -190,9 +190,13 @@ and from synthetic benchmarks. Run them yourself with `seek perf`.
 
 1. Download `Seek_<version>_x64-setup.exe` from the [latest release](https://github.com/CalinASandu/seek/releases/latest),
    or build it yourself with `.\scripts\build-installer.ps1` (it lands in `target\installer\release\bundle\nsis\`).
-2. Run it. It installs Seek for all users and registers the **Seek indexing service**. This is the only
-   admin prompt you'll see.
+2. Run it. It installs Seek for all users and registers the **Seek indexing service**. Windows
+   asks for admin rights once.
 3. Open **Seek** from the Start menu. Closing the window keeps Seek in the tray.
+
+**Updates:** once a day Seek asks GitHub whether a newer version is out and offers it in the status bar. Nothing is
+downloaded or installed until you click **Restart to update**; Windows then asks for admin rights once. Updates are
+signed, and Seek refuses any that aren't. Versions up to 0.2.0 can't update themselves: install the next one by hand.
 
 To uninstall, use **Settings → Apps**. The service is removed, and your indexes in `%ProgramData%\Seek`
 are kept in case you reinstall.
@@ -325,6 +329,7 @@ A value in `docker/.env` (`SEEK_HUB_PUBLIC`, `SEEK_HUB_LAN`) overrides what `ini
 - [x] Offline devices stay searchable
 - [x] Live updates (USN journal; changed-folder rescans everywhere else)
 - [x] Windows installer with background service
+- [x] Updates from inside the app
 - [x] Sync between your own PCs on the local network
 - [x] Space view: what fills each drive, including offline drives and other PCs
 - [x] Decimator: duplicates, leftovers of uninstalled apps and apps, every removal reversible

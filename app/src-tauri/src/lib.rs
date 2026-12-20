@@ -8,6 +8,7 @@ mod service_ctl;
 mod settings;
 mod shares;
 mod shell;
+mod updates;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ use tauri::{AppHandle, Manager, WindowEvent};
 
 use cleanup::CleanState;
 use pipe::ServiceLink;
+
+const TRAY_ID: &str = "seek";
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -83,7 +86,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Seek", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Seek", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
-    let mut tray = TrayIconBuilder::with_id("seek")
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Seek")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -154,6 +157,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .manage(link.clone())
         .manage(clean.clone())
         .setup(move |app| {
@@ -241,6 +246,8 @@ pub fn run() {
             autoclean_task::autoclean_get,
             autoclean_task::autoclean_set,
             autoclean_task::open_storage_settings,
+            updates::update_check,
+            updates::update_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Seek");

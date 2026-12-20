@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Device, HubStatus, Peers, Status } from "../api/types";
 import { formatCount, formatInt, formatRelative } from "../lib/format";
 import { hasPeers, hubSyncedText, inHubMode, lastSync } from "../lib/pcs";
@@ -14,9 +15,11 @@ interface Props {
   progress: Record<string, number>;
   peers?: Peers | null;
   hub?: HubStatus | null;
+  /** The offer of a newer Seek. */
+  update?: ReactNode;
 }
 
-export function StatusBar({ total, elapsedMs, loading, stale, onRefresh, status, devices, progress, peers = null, hub = null }: Props) {
+export function StatusBar({ total, elapsedMs, loading, stale, onRefresh, status, devices, progress, peers = null, hub = null, update }: Props) {
   const scanning = devices.filter((d) => d.state === "scanning");
   const first = scanning[0];
   return (
@@ -70,6 +73,7 @@ export function StatusBar({ total, elapsedMs, loading, stale, onRefresh, status,
         </>
       )}
       <span className="status-fill" />
+      {update}
       {first && (
         <span className="status-seg status-index">
           <span className="progress" aria-hidden="true">

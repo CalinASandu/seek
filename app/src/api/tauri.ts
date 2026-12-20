@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CleanEvent, SeekApi, SeekEvent } from "./types";
 
@@ -66,6 +66,8 @@ export function createTauriApi(): SeekApi {
     autocleanGet: () => invoke("autoclean_get"),
     autocleanSet: (kinds, emptyAfterDays) => invoke("autoclean_set", { kinds, emptyAfterDays }),
     openStorageSettings: () => invoke("open_storage_settings"),
+    updateCheck: () => invoke("update_check"),
+    updateInstall: (onProgress) => invoke("update_install", { progress: new Channel<number>(onProgress) }),
     onCleanEvent(cb) {
       let disposed = false;
       let unlisten: (() => void) | null = null;

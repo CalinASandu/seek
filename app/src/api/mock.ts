@@ -32,6 +32,8 @@ export interface MockOptions {
   hub?: boolean;
   /** What the Decimator tab finds: `default`, `empty` or `big` (default: the `?clean=` URL param). */
   clean?: CleanScenario;
+  /** A newer version that is out (default: 0.3.0 with the `?update` URL param, else none). */
+  update?: string;
 }
 
 const DAY = 86_400_000; // timestamps are unix epoch milliseconds, like the service
@@ -580,6 +582,17 @@ export function createMockApi(opts: MockOptions = {}): SeekApi {
       await delay();
       peers = peers.map((p) => (p.hostId === hostId ? { ...p, name } : p));
       emit({ type: "peersChanged" });
+    },
+    async updateCheck() {
+      const inUrl = typeof location !== "undefined" && new URLSearchParams(location.search).has("update");
+      return opts.update ?? (inUrl ? "0.3.0" : null);
+    },
+    async updateInstall(onProgress) {
+      for (let pct = 0; pct <= 100; pct += 10) {
+        await delay();
+        onProgress(pct);
+      }
+      throw new Error("The update wasn't installed: the browser preview can't install it");
     },
     async syncNow() {
       await delay();
