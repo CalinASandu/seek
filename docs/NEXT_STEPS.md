@@ -1,6 +1,6 @@
 # Seek — Status & Next Steps
 
-_Last updated: 2026-12-20 (auto-update built; v0.2.0 is the latest release). Read this first when starting a new session in this repo._
+_Last updated: 2026-12-22 (v0.3.0 released: Suggestions, auto-clean, auto-update). Read this first when starting a new session in this repo._
 
 ## Where we are
 
@@ -127,7 +127,7 @@ devices, a results page, save/load, a live-change batch, real scans (`--scan D:\
 peak memory is its own) and service round trips (`--remote`). `--json` saves, `--compare` prints deltas.
 `perf.ps1` saves to `perf-results\` (git-ignored) and compares with the previous run automatically.
 
-**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.2.0_x64-setup.exe`.
+**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_<ver>_x64-setup.exe`.
 Per-machine (Program Files — the SYSTEM service must not live in a user-writable folder). Hooks
 (`app/src-tauri/windows/hooks.nsh`): stop the service before files are replaced, `seek-service install`
 after (now idempotent: updates an existing registration), `seek-service uninstall` on uninstall; the index in
@@ -429,7 +429,7 @@ Preview: `pnpm dev` → `/?update`.
   the prompt keeps Seek and its tray icon). It needs two releases that have the updater.
 
 **Space hover glitch (2026-12-19).** Light blocks while hovering the chart: every wedge got its own GPU layer. Hover now
-fades `fill-opacity` / `background-color`. Never reproduced here, so the user still has to confirm it in the real window.
+fades `fill-opacity` / `background-color`. Confirmed by the user in the real window (2026-12-22).
 
 **Faster reviews, caches deleted for good, progress bar (2026-12-19).** Builds on the entry below and replaces what it says about
 the Recycle Bin. Each drive's bin is asked once per review or removal (`DriveCache`). Caches (`Why::Clutter`) take their size from
