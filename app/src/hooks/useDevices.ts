@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApi } from "../api/context";
 import type { Device, HubStatus, Peers, Status } from "../api/types";
 
@@ -26,9 +26,13 @@ export function useDevices() {
     }
   }, [api]);
 
+  // an older answer that arrives after a newer one must not put the older list back
+  const seq = useRef(0);
   const refresh = useCallback(async () => {
+    const mine = ++seq.current;
     try {
       const [d, s] = await Promise.all([api.listDevices(), api.status()]);
+      if (mine !== seq.current) return;
       setDevices(d);
       setStatus(s);
       setProgress((p) => {

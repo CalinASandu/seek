@@ -15,6 +15,8 @@ fn moved(n: u32) -> Entry {
         left_reason: None,
         put_back_ms: None,
         needs_admin: false,
+        deleted: false,
+        run: None,
     }
 }
 
@@ -476,4 +478,14 @@ fn a_raw_hresult_at_the_end_of_a_recycle_bin_error_is_not_shown() {
     let e = Entry { original_path: dir.path().join("a.txt").to_string_lossy().into_owned(), ..moved(1) };
     let r = put_back(&e, &FakeBin::new(Err("Couldn't read the Recycle Bin: The device is not ready. (0x80070015)".into())));
     assert_eq!(r.reason.as_deref(), Some("Couldn't read the Recycle Bin: The device is not ready."));
+}
+
+#[test]
+fn history_reads_old_entries_without_run_or_deleted() {
+    let old = r#"{"id":"a","timeMs":1,"originalPath":"C:\\x","size":2,"why":"leftover","binPath":"C:\\$R","leftReason":null}"#;
+    let e: Entry = serde_json::from_str(old).unwrap();
+    assert!(!e.deleted && e.run.is_none() && !e.needs_admin);
+    let new = r#"{"id":"b","timeMs":1,"originalPath":"C:\\x","size":2,"why":"clutter","binPath":null,"leftReason":null,"deleted":true,"run":"r1"}"#;
+    let e: Entry = serde_json::from_str(new).unwrap();
+    assert!(e.deleted && e.run.as_deref() == Some("r1") && e.why == Why::Clutter);
 }

@@ -1,12 +1,17 @@
 import type {
   AppRow,
+  AutoSettings,
   CleanEvent,
   CommitResult,
   DupCopy,
   DupGroup,
   DupScanState,
+  ExtraRow,
+  FoundEntry,
+  GameRow,
   HistoryEntry,
   ItemOutcome,
+  KindRow,
   Level,
   LeftoverRow,
   Lock,
@@ -19,6 +24,7 @@ import type {
   ReviewItem,
   DayFile,
   SeekApi,
+  Suggestions,
   UninstallState,
   Why,
 } from "./types";
@@ -64,6 +70,10 @@ export type CleanApi = Pick<
   | "uninstallState"
   | "uninstallLeftovers"
   | "openRecycleBin"
+  | "cleanSuggestions"
+  | "autocleanGet"
+  | "autocleanSet"
+  | "openStorageSettings"
 >;
 
 const DAY = 86_400_000;
@@ -408,6 +418,100 @@ function uninstallRows(app: AppRow, now: number): LeftoverRow[] {
   return defs.map((d) => leftoverRow(d, now));
 }
 
+// ---- smart suggestions ------------------------------------------------------------------------------------------
+
+/** What a suggestion id stands for in a review. */
+interface Suggested {
+  path: string;
+  size: number;
+  isDir: boolean;
+  why: Why;
+  needsAdmin: boolean;
+  level: Level | null;
+  reasons: Reason[];
+}
+
+/** The catalog kinds auto-clean may take (the user-level ones), as in `catalog.rs`. */
+const AUTO_CHOICES = [
+  { id: "temp", name: "Temporary files" },
+  { id: "crash-dumps", name: "App crash dumps" },
+  { id: "error-reports", name: "Error reports" },
+  { id: "browser-caches", name: "Browser caches" },
+  { id: "app-caches", name: "App caches" },
+  { id: "shader-caches", name: "Graphics shader caches" },
+  { id: "dev-caches", name: "Developer caches" },
+];
+const AUTO_KINDS = new Set(AUTO_CHOICES.map((c) => c.id));
+
+const S = {
+  cache: { text: "Named like a cache, temp or log folder", points: 3 },
+  untouched30: { text: "Nothing inside changed in the last 30 days", points: 1 },
+  installer: { text: "An installer or disk image", points: 2 },
+  archive: { text: "A zip or other archive", points: 1 },
+  untouched60: { text: "Not changed in the last 2 months", points: 1 },
+  oldFile: { text: "Not changed in a year", points: 2 },
+  notOpened: { text: "Not opened in the last 6 months", points: 1 },
+} satisfies Record<string, Reason>;
+
+function buildSuggestions(scenario: CleanScenario, now: number): { s: Suggestions; byId: Map<number, Suggested> } {
+  const byId = new Map<number, Suggested>();
+  const empty: Suggestions = { creep: [], detected: [], forgotten: [], games: [], windowsExtras: [] };
+  if (scenario === "empty") return { s: empty, byId };
+  let next = 90_000;
+  const kind = (id: string, name: string, about: string, folder: string, files: [string, number, boolean][], admin = false): KindRow => {
+    const items: FoundEntry[] = files.map(([n, mb, isDir]) => ({ path: `${folder}\\${n}`, isDir, size: Math.round(mb * MB), files: isDir ? 40 : 1, newestMs: now - 12 * DAY }));
+    const ids = items.map((e) => {
+      byId.set(++next, { path: e.path, size: e.size, isDir: e.isDir, why: "clutter", needsAdmin: admin, level: null, reasons: [] });
+      return next;
+    });
+    return { kind: id, name, about, size: items.reduce((a, e) => a + e.size, 0), items, needsAdmin: admin, autoAllowed: AUTO_KINDS.has(id), ids };
+  };
+  const TEMP = `${LOCAL}\\Temp`;
+  const creep = [
+    kind("dev-caches", "Developer caches", "Packages npm, pip, Yarn, NuGet, Gradle and Cargo downloaded. They download them again when a project needs them.", `${LOCAL}\\npm-cache`, [["_cacache", 2900, true], ["_logs", 40, true]]),
+    kind("temp", "Temporary files", "Files apps left in your temporary folder. Anything changed in the last 7 days stays.", TEMP, [["setup-2c1f.tmp", 610, false], ["chrome_installer", 1240, true], ["vs_setup_bootstrapper", 380, true]]),
+    kind("update-downloads", "Windows Update downloads", "Update files Windows already installed. Windows downloads again anything it still needs.", "C:\\Windows\\SoftwareDistribution\\Download", [["8d1e3c0b6a", 1500, true]], true),
+    kind("browser-caches", "Browser caches", "Copies of web pages and images. Your browser downloads them again when a page needs them; bookmarks, passwords and history stay.", `${LOCAL}\\Google\\Chrome\\User Data\\Default`, [["Cache", 820, true], ["Code Cache", 290, true]]),
+    kind("shader-caches", "Graphics shader caches", "Shaders your graphics driver compiled for games. They are rebuilt the next time a game needs them, which can make its first start a little slower.", `${LOCAL}\\NVIDIA\\DXCache`, [["dx-cache-1.bin", 640, false]]),
+    kind("windows-temp", "Windows temporary files", "Files Windows and installers left in the Windows temporary folder. Anything changed in the last 7 days stays.", "C:\\Windows\\Temp", [["MpCmdRun.log", 12, false], ["msi4e21.tmp", 360, false]], true),
+  ];
+  const row = (path: string, mb: number, days: number, reasons: Reason[], why: Why, isDir: boolean): LeftoverRow => {
+    const r: LeftoverRow = {
+      id: ++next,
+      path,
+      parent: folderOf(path),
+      size: Math.round(mb * MB),
+      modified: now - days * DAY,
+      needsAdmin: false,
+      level: levelOf(reasons.reduce((a, x) => a + x.points, 0)),
+      reasons,
+      contents: [],
+    };
+    byId.set(r.id, { path, size: r.size, isDir, why, needsAdmin: false, level: r.level, reasons });
+    return r;
+  };
+  const detected = [
+    row(`${ROAM}\\Figma\\logs`, 420, 48, [S.cache, S.untouched30], "clutter", true),
+    row(`${LOCAL}\\JetBrains\\Toolbox\\cache`, 260, 10, [S.cache, { text: "Changed in the last 30 days", points: -3 }], "clutter", true),
+  ];
+  const forgotten = [
+    row("C:\\Users\\Calin\\Downloads\\Win11_23H2_English_x64.iso", 6300, 220, [S.installer, S.untouched60], "forgotten", false),
+    row("C:\\Users\\Calin\\Downloads\\photos-2023-backup.zip", 1900, 400, [S.archive, S.oldFile], "forgotten", false),
+    row("D:\\Video\\render-final-v3.mov", 14200, 520, [S.oldFile, S.notOpened], "forgotten", false),
+  ];
+  const games: GameRow[] = [
+    { appId: "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 1091500", name: "Cyberpunk 2077", folder: "D:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077", size: 71 * GB, lastPlayedMs: now - 210 * DAY, updatedMs: now - 60 * DAY },
+    { appId: "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 1174180", name: "Red Dead Redemption 2", folder: "D:\\SteamLibrary\\steamapps\\common\\Red Dead Redemption 2", size: 119 * GB, lastPlayedMs: null, updatedMs: now - 150 * DAY },
+  ];
+  const windowsExtras: ExtraRow[] = [
+    { name: "Previous Windows installation", about: "Kept after a Windows update so you can go back.", size: 18 * GB },
+    { name: "Hibernation file", about: "Lets the PC hibernate. Turning hibernation off removes it.", size: Math.round(12.7 * GB) },
+    { name: "Windows update leftovers", about: "Old copies of system files Windows keeps after updates.", size: null },
+    { name: "Restore points", about: "Snapshots Windows takes before big changes.", size: null },
+  ];
+  return { s: { creep, detected, forgotten, games, windowsExtras }, byId };
+}
+
 // ---- apps --------------------------------------------------------------------------------------------------------
 
 /** One app gets an icon, the rest keep their letter tile, as in the real list when no icon could be read. */
@@ -471,6 +575,9 @@ function seedHistory(scenario: CleanScenario, now: number): HistoryEntry[] {
     { id: "h-seed-4", timeMs: now - 3 * DAY, originalPath: "C:\\Users\\Calin\\AppData\\Local\\OldToolCache", size: 380 * MB, why: "leftover", binPath: bin("IJ56KL", ""), leftReason: null, putBackMs: null, needsAdmin: false },
     { id: "h-seed-5", timeMs: now - 9 * DAY, originalPath: "C:\\Users\\Calin\\AppData\\Roaming\\Skype for Desktop", size: 212 * MB, why: "leftover", binPath: bin("MN78OP", ""), leftReason: null, putBackMs: null, needsAdmin: false },
     { id: "h-seed-6", timeMs: now - 40 * DAY, originalPath: "C:\\Program Files (x86)\\Contoso Updater", size: 54 * MB, why: "uninstall", binPath: bin("QR90ST", ""), leftReason: null, putBackMs: null, needsAdmin: false },
+    // auto-clean's own: one still in the Recycle Bin, one it emptied after 14 days
+    { id: "h-seed-7", timeMs: now - 3 * DAY, originalPath: `${LOCAL}\\Temp\\chrome_installer_old`, size: Math.round(2.1 * GB), why: "clutter", binPath: bin("UV12WX", ""), leftReason: null, putBackMs: null, needsAdmin: false, deleted: false, run: "auto-1" },
+    { id: "h-seed-8", timeMs: now - 20 * DAY, originalPath: `${LOCAL}\\Google\\Chrome\\User Data\\Default\\Cache_old`, size: Math.round(1.4 * GB), why: "clutter", binPath: bin("YZ34AB", ""), leftReason: null, putBackMs: null, needsAdmin: false, deleted: true, run: "auto-0" },
   ];
 }
 
@@ -482,7 +589,10 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
   const otherPcs = buildOtherPcs(scenario);
   let leftovers = buildLeftovers(scenario, now);
   let apps = buildApps(scenario, now);
-  let history = seedHistory(scenario, now);
+  let history = seedHistory(scenario, now).sort((a, b) => b.timeMs - a.timeMs);
+  const sugg = buildSuggestions(scenario, now);
+  const gone = new Set<string>();
+  let auto: AutoSettings = { kinds: scenario === "empty" ? [] : ["temp", "browser-caches"], emptyAfterDays: 14, lastRunMs: scenario === "empty" ? 0 : now - 3 * DAY, lastLowRunMs: 0, choices: AUTO_CHOICES };
   const uninstallLeft = new Map<string, LeftoverRow[]>();
   const uninstalls = new Map<string, { at: number; stubborn: boolean }>();
   const reviews = new Map<string, { items: ReviewItem[] }>();
@@ -573,6 +683,7 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
   /** What the backend does when a commit moved files: groups left with nothing to free go, the keep is picked again. */
   function dropMoved(paths: string[]) {
     const set = new Set(paths.map((p) => p.toLowerCase()));
+    for (const p of set) gone.add(p);
     const next: DupGroup[] = [];
     for (const g of groups) {
       const copies = g.copies.filter((c) => !set.has(c.path.toLowerCase())).map((c) => ({ ...c, suggestedKeep: false }));
@@ -676,6 +787,16 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
           }),
         );
       }
+      if (req.kind === "suggestions") {
+        return review(
+          req.ids.flatMap((id) => {
+            const it = sugg.byId.get(id);
+            if (!it || gone.has(it.path.toLowerCase())) return [];
+            const locked = isProtected(it.path) ? ("protected" as Lock) : null;
+            return [{ ...base, path: it.path, size: it.size, isDir: it.isDir, files: it.isDir ? 40 : 1, why: it.why, lock: locked, needsAdmin: it.needsAdmin, level: it.level, reasons: it.reasons }];
+          }),
+        );
+      }
       if (req.kind === "stale") {
         return review(
           req.ids.flatMap((id) => {
@@ -718,13 +839,25 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       const recorded: Recorded[] = [];
       const movedPaths: string[] = [];
       let movedBytes = 0;
-      for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
-        const it = rev.items.find((i) => i.id === id)!;
+      const chosen = [...new Set(ids)].sort((a, b) => a - b).map((id) => rev.items.find((i) => i.id === id)!);
+      const totalBytes = chosen.reduce((s, i) => s + i.size, 0);
+      let doneBytes = 0;
+      for (const [n, it] of chosen.entries()) {
+        const id = it.id;
+        emit({ type: "removing", done: n, total: chosen.length, doneBytes, totalBytes, current: it.path });
+        if (simulate) await sleep(400);
+        doneBytes += it.size;
         const reason = it.lock !== null ? ENGINE_REASON[it.lock] : isProtected(it.path) ? ENGINE_REASON.protected : (STAYS[it.path] ?? null);
         const entryId = `h-${nextHistory++}`;
         if (reason) {
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "left", reason } });
           entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: null, leftReason: reason, putBackMs: null, needsAdmin: false });
+        } else if (it.why === "clutter") {
+          // Caches are deleted for good, never to the Recycle Bin
+          out.push({ id, path: it.path, size: it.size, outcome: { kind: "deleted" } });
+          entries.push({ id: entryId, timeMs: Date.now(), originalPath: it.path, size: it.size, why: it.why, binPath: null, leftReason: null, putBackMs: null, needsAdmin: it.needsAdmin, deleted: true, run: null });
+          movedBytes += it.size;
+          movedPaths.push(it.path);
         } else {
           const bin = binPathFor(it.path, id + nextHistory);
           out.push({ id, path: it.path, size: it.size, outcome: { kind: "moved", binPath: bin } });
@@ -734,6 +867,7 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
           movedPaths.push(it.path);
         }
       }
+      emit({ type: "removing", done: chosen.length, total: chosen.length, doneBytes, totalBytes, current: "" });
       history = [...entries.reverse(), ...history];
       dropMoved(movedPaths);
       return { items: out, movedBytes, stoppedEarly: null, recorded, historyError: null, historyNote: null };
@@ -774,6 +908,38 @@ export function createMockClean(opts: MockCleanOptions): CleanApi {
       return (uninstallLeft.get(appId) ?? []).map((r) => ({ ...r }));
     },
     async openRecycleBin() {
+      await delay();
+    },
+    async cleanSuggestions() {
+      await delay();
+      if (simulate) await sleep(700);
+      const keep = (p: string) => !gone.has(p.toLowerCase());
+      const s = sugg.s;
+      const creep = s.creep
+        .map((k) => {
+          const idx = k.items.map((e, i) => (keep(e.path) ? i : -1)).filter((i) => i >= 0);
+          const items = idx.map((i) => k.items[i]!);
+          return { ...k, items, ids: idx.map((i) => k.ids[i]!), size: items.reduce((a, e) => a + e.size, 0) };
+        })
+        .filter((k) => k.size > 0);
+      return {
+        creep,
+        detected: s.detected.filter((r) => keep(r.path)).map((r) => ({ ...r })),
+        forgotten: s.forgotten.filter((r) => keep(r.path)).map((r) => ({ ...r })),
+        games: s.games.map((g) => ({ ...g })),
+        windowsExtras: s.windowsExtras.map((x) => ({ ...x })),
+      };
+    },
+    async autocleanGet() {
+      await delay();
+      return { ...auto, kinds: [...auto.kinds] };
+    },
+    async autocleanSet(kinds, emptyAfterDays) {
+      await delay();
+      auto = { ...auto, kinds: [...new Set(kinds.filter((k) => AUTO_KINDS.has(k)))], emptyAfterDays: Math.min(365, Math.max(1, Math.round(emptyAfterDays))) };
+      return { ...auto, kinds: [...auto.kinds] };
+    },
+    async openStorageSettings() {
       await delay();
     },
   };

@@ -123,7 +123,7 @@ fn job(items: Vec<ReviewItem>) -> ElevatedJob {
 fn reason(o: &ItemOutcome) -> &str {
     match &o.outcome {
         Outcome::Left { reason } => reason,
-        Outcome::Moved { .. } => panic!("moved: {}", o.path),
+        Outcome::Moved { .. } | Outcome::Deleted { .. } => panic!("removed: {}", o.path),
     }
 }
 
@@ -1277,4 +1277,31 @@ fn a_second_client_waits_for_a_free_instance_instead_of_failing() {
     assert!(t.elapsed() >= Duration::from_millis(300), "it should have had to wait");
     freed.join().unwrap();
     drop(first);
+}
+
+// ---- Smart suggestions: Windows-level clutter only ------------------------------------------------------
+
+#[test]
+fn elevated_takes_clutter_only_inside_admin_kinds() {
+    let env = Env::new();
+    let inside = env.file(r"win\Temp\old.log", b"x");
+    let system = env.file(r"win\System32\x.dll", b"x");
+    let mine = env.file(r"users\me\appdata\Temp\a.tmp", b"x");
+    let check = |p: &Path, why| check_item(&env.item(0, p, why), &env.places, &HashSet::new());
+    assert_eq!(check(&inside, Why::Clutter), Ok(()));
+    assert!(check(&system, Why::Clutter).is_err());
+    assert!(check(&mine, Why::Clutter).is_err(), "user clutter never goes to the admin step");
+    assert!(check(&inside, Why::Forgotten).is_err());
+}
+
+#[test]
+fn elevated_refuses_clutter_reached_through_a_junction() {
+    let env = Env::new();
+    env.folder(r"win\System32");
+    std::fs::create_dir_all(env.p(r"win\Temp")).unwrap();
+    assert!(crate::paths::make_junction(&env.p(r"win\Temp\link"), &env.p(r"win\System32")));
+    let through = env.file(r"win\System32\x.dll", b"x");
+    let _ = through;
+    let via = env.p(r"win\Temp\link\x.dll");
+    assert!(check_item(&env.item(0, &via, Why::Clutter), &env.places, &HashSet::new()).is_err());
 }

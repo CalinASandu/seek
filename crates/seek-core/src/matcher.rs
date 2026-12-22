@@ -258,11 +258,9 @@ fn eval(n: &Node, sd: &SearchDevice, row: u32, sc: &mut Scratch) -> bool {
                     if ix.is_dir(row) {
                         return false;
                     }
+                    // `tar.gz` is an extension too: the name ends with a dot and then the extension
                     let name = ix.name_lower(row);
-                    match name.rfind('.') {
-                        Some(dot) => exts.iter().any(|e| e == &name[dot + 1..]),
-                        None => false,
-                    }
+                    exts.iter().any(|e| name.strip_suffix(e.as_str()).is_some_and(|rest| rest.ends_with('.')))
                 }
                 Leaf::Size { min, max } => (*min..=*max).contains(&ix.size(row)),
                 Leaf::Modified { min, max } => (*min..=*max).contains(&ix.modified(row)),

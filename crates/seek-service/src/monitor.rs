@@ -463,6 +463,12 @@ pub fn start_scan(state: &Arc<State>, id: DeviceId, v: VolumeInfo) {
     });
 }
 
+/// Whether a stopped follower leaves the index out of date for good: any error but the volume being gone (which
+/// `poll_volumes` handles). A rescan also falls back to a directory watcher when the journal cannot be followed.
+fn rescan_after(e: &FollowError) -> bool {
+    !matches!(e, FollowError::Gone)
+}
+
 /// One pass over every USN follower: apply changes, handle journal resets.
 pub fn poll_journals(state: &Arc<State>) {
     let mut rescan = Vec::new();
@@ -476,12 +482,11 @@ pub fn poll_journals(state: &Arc<State>) {
                 }
                 true
             }
-            Err(FollowError::JournalReset) => {
-                rescan.push(id);
-                false
-            }
             Err(e) => {
                 tracing::warn!("journal follow for {id} stopped: {e}");
+                if rescan_after(&e) {
+                    rescan.push(id);
+                }
                 false
             }
         });
@@ -522,5 +527,18 @@ pub fn rescan(state: &Arc<State>, id: DeviceId) -> Result<(), String> {
             Ok(())
         }
         None => Err("drive is not connected".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_follower_that_stops_for_any_reason_but_a_removed_drive_leads_to_a_rescan() {
+        assert!(rescan_after(&FollowError::JournalReset));
+        assert!(rescan_after(&FollowError::AccessDenied));
+        assert!(rescan_after(&FollowError::Io(std::io::Error::other("read failed"))));
+        assert!(!rescan_after(&FollowError::Gone));
     }
 }

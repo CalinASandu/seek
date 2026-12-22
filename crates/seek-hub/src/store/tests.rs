@@ -664,3 +664,16 @@ fn pc_metadata_is_bounded() {
     assert_eq!(s.set_pc_devices(a.host_id, vec![fat], vec![profile.clone()]), Err(Refusal::QuotaFull));
     s.set_pc_devices(a.host_id, ok, vec![profile; 64]).unwrap();
 }
+
+#[test]
+fn last_seen_recovers_after_a_clock_set_ahead() {
+    let e = env();
+    let (s, a, _) = one_pc_one_drive(&e);
+    let year = 365 * 24 * 3600 * 1000;
+    s.touch_pc(a.host_id, 1_000_000 + year);
+    // the clock is corrected: the new time must reach the disk, not wait for the future to pass
+    s.touch_pc(a.host_id, 2_000_000);
+    drop(s);
+    let s = e.open();
+    assert_eq!(s.pcs().iter().find(|p| p.host_id == a.host_id).unwrap().last_seen_ms, 2_000_000);
+}

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Link2, Link2Off, Monitor, Moon, Plus, Sun, X } from "lucide-react";
-import type { HubStatus, Peers, Settings } from "../api/types";
+import type { AutoSettings, HubStatus, Peers, Settings } from "../api/types";
 import { useApi } from "../api/context";
-import { formatSize } from "../lib/format";
+import { formatRelative, formatSize } from "../lib/format";
 import { hubSyncedText, hubUnlinked, inHubMode } from "../lib/pcs";
 import { Dialog } from "./Dialog";
 import { Segmented, type SegmentedItem } from "./Segmented";
@@ -91,6 +91,8 @@ export function SettingsPanel({ settings, version, peers, hub, problem, onChange
               </button>
             </div>
           </section>
+
+          <AutoClean startWithWindows={settings.startWithWindows} onStartWithWindows={() => onChange({ startWithWindows: true })} />
 
           <section className="setting-group" aria-labelledby="set-pcs">
             <h3 id="set-pcs">Linked devices</h3>
@@ -273,6 +275,63 @@ export function SettingsPanel({ settings, version, peers, hub, problem, onChange
         </Dialog>
       )}
     </div>
+  );
+}
+
+/** Auto-clean's switches and when it last ran. */
+function AutoClean({ startWithWindows, onStartWithWindows }: { startWithWindows: boolean; onStartWithWindows: () => void }) {
+  const api = useApi();
+  const [auto, setAuto] = useState<AutoSettings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const fail = (e: unknown) => setError(`Auto-clean couldn't be saved. ${e instanceof Error ? e.message : String(e)}`);
+  const got = (a: AutoSettings) => {
+    setAuto(a);
+    setError(null);
+  };
+  useEffect(() => {
+    api.autocleanGet().then(got, () => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+  if (!auto) return null;
+  const save = (kinds: string[], d: number) => api.autocleanSet(kinds, d).then(got, fail);
+  const flip = (id: string) => void save(auto.kinds.includes(id) ? auto.kinds.filter((k) => k !== id) : [...auto.kinds, id], auto.emptyAfterDays);
+  return (
+    <section className="setting-group" aria-labelledby="set-auto">
+      <h3 id="set-auto">Auto-clean</h3>
+      <p className="setting-desc">
+        Seek removes the kinds you switch on once a week while you're away from the PC, and daily when the system drive is
+        nearly full. They're deleted for good, not moved to the Recycle Bin. {auto.lastRunMs > 0 ? `Last ran ${formatRelative(auto.lastRunMs)}.` : "It hasn't run yet."}
+      </p>
+      <div className="auto-list">
+        {auto.choices.map((c) => (
+          <div className="auto-choice" key={c.id}>
+            <span id={`auto-${c.id}`}>{c.name}</span>
+            <button
+              role="switch"
+              aria-checked={auto.kinds.includes(c.id)}
+              aria-labelledby={`auto-${c.id}`}
+              className={`switch${auto.kinds.includes(c.id) ? " is-on" : ""}`}
+              onClick={() => flip(c.id)}
+            >
+              <span />
+            </button>
+          </div>
+        ))}
+      </div>
+      {!startWithWindows && auto.kinds.length > 0 && (
+        <div className="setting-row">
+          <span className="setting-desc">Auto-clean only runs while Seek runs.</span>
+          <button className="btn" onClick={onStartWithWindows}>
+            Start with Windows
+          </button>
+        </div>
+      )}
+      {error && (
+        <p className="setting-desc review-warn" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
   );
 }
 

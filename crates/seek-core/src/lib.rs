@@ -12,6 +12,7 @@ pub mod same_size;
 pub mod search;
 pub mod folder_facts;
 pub mod space;
+pub mod suggest;
 pub mod synth;
 pub mod types;
 

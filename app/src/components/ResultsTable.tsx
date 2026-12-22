@@ -100,7 +100,7 @@ export function ResultsTable({
   const api = useApi();
   const innerRef = useRef<HTMLDivElement>(null);
   const scroller = scrollerRef ?? innerRef;
-  const { getRow, ensure } = useRows(searchId, onStale);
+  const { getRow, ensure, rowsAt } = useRows(searchId, onStale);
   const [widths, setWidths] = useState(loadWidths);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [focus, setFocus] = useState(0);
@@ -176,14 +176,20 @@ export function ResultsTable({
       .filter(openable)
       .forEach((r) => void api.revealPath(r.fullPath));
   }, [api, selectedRows, openable]);
-  const copyPaths = useCallback(() => {
-    const rows = selectedRows();
-    void copy(rows.map((r) => r.fullPath).join("\n"), rows.length > 1 ? `${rows.length} paths copied` : "Path copied");
-  }, [selectedRows, copy]);
-  const copyNames = useCallback(() => {
-    const rows = selectedRows();
-    void copy(rows.map((r) => r.name).join("\n"), rows.length > 1 ? `${rows.length} names copied` : "Name copied");
-  }, [selectedRows, copy]);
+  // a selection can reach past the pages that were loaded (Ctrl+A): copying fetches the rest, it doesn't skip them
+  const copyRows = useCallback(
+    async (text: (r: ResultRow) => string, one: string, many: string) => {
+      try {
+        const rows = await rowsAt(selected.size ? [...selected].sort((a, b) => a - b) : [focus]);
+        await copy(rows.map(text).join("\n"), rows.length > 1 ? `${rows.length} ${many}` : one);
+      } catch {
+        notify("Couldn't copy the rows");
+      }
+    },
+    [rowsAt, selected, focus, copy, notify],
+  );
+  const copyPaths = useCallback(() => void copyRows((r) => r.fullPath, "Path copied", "paths copied"), [copyRows]);
+  const copyNames = useCallback(() => void copyRows((r) => r.name, "Name copied", "names copied"), [copyRows]);
 
   // ---- selection ------------------------------------------------------------
   const moveTo = (i: number, extend: boolean) => {

@@ -635,4 +635,21 @@ mod tests {
         assert_eq!(devs_of(run(r#"drive:"Laptop/System"|drive:"desk/backup" report"#)), [0].into());
     }
 
+
+    #[test]
+    fn ext_with_a_dot_inside_matches_double_extensions() {
+        let ix = DeviceIndex::from_raw(
+            5,
+            vec![e(5, 5, ".", true), e(10, 5, "backup.tar.gz", false), e(11, 5, "notes.gz", false), e(12, 5, "tar.gz", false)],
+        );
+        let d = dev("S", "C:\\");
+        let devs = [SearchDevice { device: &d, index: &ix, mount: "C:\\", online: true, pc: "" }];
+        let run = |q: &str| {
+            let hits = search(&devs, &parse_at(q, now()).unwrap(), SortKey::Name, false, &|| false).unwrap();
+            hits.iter().map(|h| materialize(&devs, *h).name).collect::<Vec<_>>()
+        };
+        assert_eq!(run("ext:tar.gz"), ["backup.tar.gz"]);
+        assert_eq!(run("ext:.tar.gz;docx"), ["backup.tar.gz"]);
+        assert_eq!(run("ext:gz"), ["backup.tar.gz", "notes.gz", "tar.gz"]);
+    }
 }

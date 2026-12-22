@@ -1,6 +1,6 @@
 //! Query language: hand-written tokenizer and parser producing an [`Expr`] tree.
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -65,10 +65,12 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
-    parse_at(input, chrono::Local::now().fixed_offset())
+    parse_at(input, chrono::Local::now())
 }
 
-pub fn parse_at(input: &str, now: DateTime<FixedOffset>) -> Result<Expr, ParseError> {
+/// `now` carries the time zone dates are read in: a day or month is cut at local midnight of that day, with the
+/// offset (daylight saving) the zone had then, not the one it has now.
+pub fn parse_at<Tz: TimeZone>(input: &str, now: DateTime<Tz>) -> Result<Expr, ParseError> {
     let mut p = Parser {
         c: input.chars().collect(),
         i: 0,
@@ -85,10 +87,10 @@ pub fn parse_at(input: &str, now: DateTime<FixedOffset>) -> Result<Expr, ParseEr
     Ok(Expr::And(groups))
 }
 
-struct Parser {
+struct Parser<Tz: TimeZone> {
     c: Vec<char>,
     i: usize,
-    now: DateTime<FixedOffset>,
+    now: DateTime<Tz>,
 }
 
 fn err<T>(message: impl Into<String>, position: usize) -> Result<T, ParseError> {
@@ -98,7 +100,7 @@ fn err<T>(message: impl Into<String>, position: usize) -> Result<T, ParseError> 
     })
 }
 
-impl Parser {
+impl<Tz: TimeZone> Parser<Tz> {
     fn peek(&self) -> Option<char> {
         self.c.get(self.i).copied()
     }
@@ -268,7 +270,7 @@ impl Parser {
                 t(Term::Size { min, max })
             }
             "dm" => {
-                let (min, max) = parse_date_filter(&value, self.now).map_err(|m| ParseError {
+                let (min, max) = parse_date_filter(&value, &self.now).map_err(|m| ParseError {
                     message: m,
                     position: start,
                 })?;
@@ -406,8 +408,8 @@ fn parse_size(v: &str) -> Result<(Option<u64>, Option<u64>), String> {
 }
 
 /// `[start, end]` in unix ms of a `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `today` or `yesterday` spec.
-fn date_interval(spec: &str, now: DateTime<FixedOffset>) -> Result<(i64, i64), String> {
-    let offset = *now.offset();
+fn date_interval<Tz: TimeZone>(spec: &str, now: &DateTime<Tz>) -> Result<(i64, i64), String> {
+    let tz = now.timezone();
     let day_range = |d: NaiveDate| -> Result<(NaiveDate, NaiveDate), String> {
         let next = d.succ_opt().ok_or("date out of range")?;
         Ok((d, next))
@@ -458,9 +460,10 @@ fn date_interval(spec: &str, now: DateTime<FixedOffset>) -> Result<(i64, i64), S
     };
     let ms = |d: NaiveDate| -> Result<i64, String> {
         let naive = d.and_hms_opt(0, 0, 0).ok_or("date out of range")?;
-        offset
-            .from_local_datetime(&naive)
-            .single()
+        // midnight can be skipped by a clock change (then the first hour that exists) or happen twice (the first)
+        tz.from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| tz.from_local_datetime(&(naive + chrono::Duration::hours(1))).earliest())
             .map(|dt| dt.timestamp_millis())
             .ok_or_else(|| "date out of range".to_string())
     };
@@ -468,9 +471,9 @@ fn date_interval(spec: &str, now: DateTime<FixedOffset>) -> Result<(i64, i64), S
     Ok((ms(from)?, ms(to)? - 1))
 }
 
-fn parse_date_filter(
+fn parse_date_filter<Tz: TimeZone>(
     v: &str,
-    now: DateTime<FixedOffset>,
+    now: &DateTime<Tz>,
 ) -> Result<(Option<i64>, Option<i64>), String> {
     if v.is_empty() {
         return Err("dm: needs a value".into());
@@ -511,6 +514,7 @@ fn parse_date_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
 
     fn now() -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339("2026-10-04T15:00:00+03:00").unwrap()
@@ -686,4 +690,56 @@ mod tests {
         assert_eq!(parse("pc:").unwrap_err().message, "pc: needs a name");
     }
 
+
+    /// A zone with daylight saving: UTC+3 from April to October, UTC+2 otherwise.
+    #[derive(Clone, Copy, Debug)]
+    struct Eet;
+    #[derive(Clone, Copy, Debug)]
+    struct EetOffset(i32);
+    impl chrono::Offset for EetOffset {
+        fn fix(&self) -> FixedOffset {
+            FixedOffset::east_opt(self.0).unwrap()
+        }
+    }
+    fn eet(month: u32) -> EetOffset {
+        EetOffset(if (4..=10).contains(&month) { 3 } else { 2 } * 3600)
+    }
+    impl TimeZone for Eet {
+        type Offset = EetOffset;
+        fn from_offset(_: &EetOffset) -> Eet {
+            Eet
+        }
+        fn offset_from_local_date(&self, d: &NaiveDate) -> chrono::LocalResult<EetOffset> {
+            chrono::LocalResult::Single(eet(d.month()))
+        }
+        fn offset_from_local_datetime(&self, d: &chrono::NaiveDateTime) -> chrono::LocalResult<EetOffset> {
+            chrono::LocalResult::Single(eet(d.month()))
+        }
+        fn offset_from_utc_date(&self, d: &NaiveDate) -> EetOffset {
+            eet(d.month())
+        }
+        fn offset_from_utc_datetime(&self, d: &chrono::NaiveDateTime) -> EetOffset {
+            eet(d.month())
+        }
+    }
+
+    #[test]
+    fn a_date_is_cut_at_midnight_of_that_day_whatever_the_offset_is_today() {
+        let winter = Eet.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let range = |q: &str| match parse_at(q, winter).unwrap() {
+            Expr::And(v) => match v[0] {
+                Expr::Term(Term::Modified { min: Some(a), max: Some(b) }) => (a, b),
+                ref other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        const H: i64 = 3_600_000;
+        let jul1 = 1_782_864_000_000; // 2026-07-01T00:00:00Z
+        assert_eq!(range("dm:2026-07-01"), (jul1 - 3 * H, jul1 + 24 * H - 3 * H - 1), "summer day, +3");
+        let dec1 = 1_796_083_200_000; // 2026-12-01T00:00:00Z
+        assert_eq!(range("dm:2026-12-01").0, dec1 - 2 * H, "winter day, +2");
+        // a month that starts in winter time and ends in summer time
+        let (mar, apr) = (range("dm:2026-03"), range("dm:2026-04"));
+        assert_eq!(mar.1 + 1, apr.0);
+    }
 }

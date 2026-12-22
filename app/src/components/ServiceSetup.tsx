@@ -42,7 +42,7 @@ export function ServiceSetup({ state }: { state: Exclude<ServiceState, "connecte
         <div className="setup-note">
           <ShieldCheck size={16} aria-hidden="true" />
           <span>
-            Installing needs administrator permission once. Windows will show a single prompt, and Seek never asks again.
+            Installing needs administrator permission. Windows will show a single prompt.
           </span>
         </div>
         <button className="btn btn-primary btn-lg" onClick={() => void install()} disabled={busy}>

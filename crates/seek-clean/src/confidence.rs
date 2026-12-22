@@ -44,6 +44,20 @@ pub enum Evidence {
     /// Not under Program Files, Program Files (x86), ProgramData or the user's AppData: an install
     /// folder there may be the user's own (added in final review).
     OutsideProgramFolders,
+    /// Smart suggestions: named `cache`, `temp`, `logs` and the like.
+    CacheName,
+    /// Smart suggestions: nothing inside changed in the last 30 days.
+    Untouched30,
+    /// Smart suggestions: an installer or a disk image.
+    Installer,
+    /// Smart suggestions: an archive.
+    Archive,
+    /// Smart suggestions: not changed in the last 2 months.
+    Untouched60,
+    /// Smart suggestions: a file not changed in a year.
+    OldFile,
+    /// Smart suggestions: Windows says it wasn't opened in the last 6 months.
+    NotOpened,
 }
 
 /// Evidence, points, and the sentence the window shows. Sentences say what was seen, not what to do.
@@ -64,6 +78,13 @@ pub const POINTS: &[(Evidence, i32, &str)] = &[
     (Evidence::PublisherStillInstalled, -4, "The publisher still has an app installed"),
     (Evidence::RecentlyChanged, -3, "Changed in the last 30 days"),
     (Evidence::OutsideProgramFolders, -3, "Outside the usual program folders"),
+    (Evidence::CacheName, 3, "Named like a cache, temp or log folder"),
+    (Evidence::Untouched30, 1, "Nothing inside changed in the last 30 days"),
+    (Evidence::Installer, 2, "An installer or disk image"),
+    (Evidence::Archive, 1, "A zip or other archive"),
+    (Evidence::Untouched60, 1, "Not changed in the last 2 months"),
+    (Evidence::OldFile, 2, "Not changed in a year"),
+    (Evidence::NotOpened, 1, "Not opened in the last 6 months"),
 ];
 
 /// Level boundaries, from the spec: 5 or more, 2 to 4, 0 to 1, below 0.
@@ -164,7 +185,7 @@ mod tests {
 
     #[test]
     fn the_table_has_every_spec_row_once() {
-        assert_eq!(POINTS.len(), 16);
+        assert_eq!(POINTS.len(), 23);
         for (i, (e, _, _)) in POINTS.iter().enumerate() {
             assert!(POINTS[i + 1..].iter().all(|(o, _, _)| o != e), "{e:?} twice");
         }
@@ -190,6 +211,13 @@ mod tests {
             (Evidence::PublisherStillInstalled, -4),
             (Evidence::RecentlyChanged, -3),
             (Evidence::OutsideProgramFolders, -3),
+            (Evidence::CacheName, 3),
+            (Evidence::Untouched30, 1),
+            (Evidence::Installer, 2),
+            (Evidence::Archive, 1),
+            (Evidence::Untouched60, 1),
+            (Evidence::OldFile, 2),
+            (Evidence::NotOpened, 1),
         ];
         assert_eq!(spec.len(), POINTS.len());
         for (ev, points) in spec {

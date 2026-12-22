@@ -123,12 +123,11 @@ export function Sunburst(p: Props) {
               key={a.key}
               data-key={a.key}
               data-kind={a.kind}
-              data-active={hoverKey ? String(active) : undefined}
               data-dim={hoverKey ? String(!active) : undefined}
               className="sb-arc"
               d={arcPath(a, R, R)}
               fillRule="evenodd"
-              style={{ fill: fillOf(a), fillOpacity: a.opacity }}
+              style={{ fill: fillOf(a), opacity: a.opacity }}
               onPointerEnter={() => p.onHover(a.key)}
               onClick={() => a.kind === "folder" && p.onOpen(a)}
               onContextMenu={(e) => ctx(e, a)}

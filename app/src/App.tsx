@@ -16,12 +16,15 @@ import { SpaceView, type Tab } from "./components/space/SpaceView";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateButton } from "./components/UpdateButton";
 import { ViewSwitch, type View } from "./components/ViewSwitch";
+import { useCleanup } from "./hooks/useCleanup";
 import { useDevices } from "./hooks/useDevices";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { useMouseNav } from "./hooks/useMouseNav";
 import { useSearch } from "./hooks/useSearch";
 import { useSettings } from "./hooks/useSettings";
+import { useUpdate } from "./hooks/useUpdate";
 import { useSpaceNav } from "./hooks/useSpaceNav";
 import { errText, remotePcNames } from "./lib/pcs";
 import { composeQuery, filterOn, folderFilter, toggleFilter, type Filter, type SearchInput } from "./lib/query";
@@ -82,6 +85,7 @@ function Shell() {
 
   const { devices, status, progress, peers, hub, refresh } = useDevices();
   const remotePc = useMemo(() => remotePcNames(devices, peers), [devices, peers]);
+  const appUpdate = useUpdate(api);
   const { settings, problem: settingsProblem, update } = useSettings();
   // Both save first and only then change the list the rows are judged by, so a failed save never shows as protected.
   // Each adds or removes relative to the list when its turn in the save queue comes, so quick choices all survive.
@@ -107,6 +111,8 @@ function Shell() {
     [devices, remotePc],
   );
   const [cleanTab, setCleanTab] = useState<{ tab: CleanTab } | undefined>(undefined);
+  // One Decimator controller for the window: the Overview's Smart suggestions row reads its list.
+  const cleanCtl = useCleanup(api, view === "clean");
   const [cleanOpened, setCleanOpened] = useState(view === "clean");
   useEffect(() => {
     if (view === "clean") setCleanOpened(true);
@@ -210,6 +216,8 @@ function Shell() {
         <TitleBar />
         <main className="main-bare">
           <ServiceSetup state={service} />
+          {/* also here: a newer version may be what fixes the service */}
+          <UpdateButton update={appUpdate} />
         </main>
       </div>
     );
@@ -269,6 +277,7 @@ function Shell() {
           onUnprotect={unprotectPath}
           notify={notify}
           openTab={cleanTab}
+          ctl={cleanCtl}
         />
       )}
       {view === "clean" ? null : view === "overview" ? (
@@ -286,6 +295,7 @@ function Shell() {
               setView("clean");
             }}
             onProtect={protectPath}
+            clean={cleanCtl}
           />
         </main>
       ) : view === "space" ? (
@@ -355,6 +365,7 @@ function Shell() {
         progress={progress}
         peers={peers}
         hub={hub}
+        update={<UpdateButton update={appUpdate} />}
       />
 
       {toast && (

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use seek_clean::autoclean::AutoSettings;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -13,11 +14,14 @@ pub struct Settings {
     /// Files and folders Cleanup never touches ("Always protect"). Settings files from before this
     /// existed have no such key and load with none.
     pub protected_paths: Vec<String>,
+    /// Auto-clean's switches and its last runs. Changed only through `change`, never by the window's
+    /// own settings save.
+    pub auto_clean: AutoSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { start_with_windows: true, theme: "system".into(), exclude_folders: Vec::new(), protected_paths: Vec::new() }
+        Self { start_with_windows: true, theme: "system".into(), exclude_folders: Vec::new(), protected_paths: Vec::new(), auto_clean: AutoSettings::default() }
     }
 }
 
@@ -71,12 +75,27 @@ fn protected_from(read: std::io::Result<Vec<u8>>, file: &Path) -> Result<Vec<Str
     }
 }
 
-/// Saves the settings, unless the file there exists and can't be read: overwriting it could lose
-/// the protected list. Written to a temp file in the same folder and renamed over the old one.
-pub fn save(s: &Settings) -> Result<(), String> {
-    save_to(&path().ok_or_else(|| NO_APPDATA.to_string())?, s)
+
+/// One read-change-save at a time, so auto-clean's run times and the window's save never undo each other.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads the saved settings (defaults when there is no file), applies `f` and saves them. A file that
+/// can't be read is an error and is left as it is.
+pub fn change(f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let p = path().ok_or_else(|| NO_APPDATA.to_string())?;
+    change_at(&p, f)
 }
 
+fn change_at(p: &Path, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = read_settings(std::fs::read(p), p)?.unwrap_or_default();
+    f(&mut s);
+    save_to(p, &s)?;
+    Ok(s)
+}
+
+/// Saves the settings, unless the file there exists and can't be read: overwriting it could lose
+/// the protected list. Written to a temp file in the same folder and renamed over the old one.
 fn save_to(p: &Path, s: &Settings) -> Result<(), String> {
     read_settings(std::fs::read(p), p).map_err(|e| format!("{e} It wasn't overwritten; fix or delete it first."))?;
     if let Some(dir) = p.parent() {
@@ -99,7 +118,7 @@ mod tests {
     fn json_matches_ui_shape_and_tolerates_missing_fields() {
         let s = Settings::default();
         let json = serde_json::to_string(&s).unwrap();
-        assert_eq!(json, r#"{"startWithWindows":true,"theme":"system","excludeFolders":[],"protectedPaths":[]}"#);
+        assert_eq!(json, r#"{"startWithWindows":true,"theme":"system","excludeFolders":[],"protectedPaths":[],"autoClean":{"kinds":[],"emptyAfterDays":14,"lastRunMs":0,"lastLowRunMs":0}}"#);
         let partial: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(partial.theme, "dark");
         assert!(partial.start_with_windows);
@@ -170,4 +189,17 @@ mod tests {
         let kept: Settings = serde_json::from_str(r#"{"protectedPaths":["D:\\keep"]}"#).unwrap();
         assert_eq!(kept.protected_paths, vec!["D:\\keep".to_string()]);
     }
+
+    #[test]
+    fn the_window_never_overwrites_auto_clean() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        change_at(&p, |s| s.auto_clean.kinds = vec!["temp".into()]).unwrap();
+        // The window sends its settings without auto-clean (it never had them).
+        let from_window: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        let saved = change_at(&p, |s| *s = Settings { auto_clean: s.auto_clean.clone(), ..from_window }).unwrap();
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.auto_clean.kinds, ["temp"]);
+    }
+
 }

@@ -326,7 +326,7 @@ pub fn largest_files(ix: &DeviceIndex, t: &FolderTotals, folder: Option<u32>, li
     if limit == 0 {
         return Vec::new();
     }
-    let mut heap: BinaryHeap<Reverse<(u64, Reverse<u32>)>> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap: BinaryHeap<Reverse<(u64, Reverse<u32>)>> = BinaryHeap::with_capacity(limit.min(ix.len()).saturating_add(1));
     t.files_below(ix, t.slot(folder), |r| {
         let size = ix.size(r);
         if heap.len() == limit && heap.peek().is_some_and(|Reverse((min, _))| size <= *min) {
@@ -614,5 +614,12 @@ mod tests {
         ix.apply(&[Change::Delete { id: 5 }]);
         ix.compact();
         assert!(!t.is_current(&ix), "renumbered rows");
+    }
+
+    #[test]
+    fn a_huge_limit_is_not_reserved_up_front() {
+        let ix = DeviceIndex::from_raw(0, vec![file(1, 0, "a", 5), file(2, 0, "b", 9)]);
+        let t = FolderTotals::compute(&ix, None);
+        assert_eq!(largest_files(&ix, &t, None, usize::MAX), [row(&ix, "b"), row(&ix, "a")]);
     }
 }

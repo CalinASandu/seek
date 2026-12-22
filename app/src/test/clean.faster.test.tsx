@@ -14,6 +14,8 @@ async function openClean(api: SeekApi) {
   const user = userEvent.setup();
   render(<App api={api} />);
   await user.click(await screen.findByRole("radio", { name: "Decimator" }));
+  // the Decimator opens on Suggestions; these tests start from Duplicates
+  await user.click(screen.getByRole("tab", { name: "Duplicates" }));
   return user;
 }
 

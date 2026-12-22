@@ -1,6 +1,6 @@
 # Seek — Status & Next Steps
 
-_Last updated: 2026-12-10 (v0.2.0 released: Day by day, history and Decimator fixes). Read this first when starting a new session in this repo._
+_Last updated: 2026-12-22 (v0.3.0 released: Suggestions, auto-clean, auto-update). Read this first when starting a new session in this repo._
 
 ## Where we are
 
@@ -127,7 +127,7 @@ devices, a results page, save/load, a live-change batch, real scans (`--scan D:\
 peak memory is its own) and service round trips (`--remote`). `--json` saves, `--compare` prints deltas.
 `perf.ps1` saves to `perf-results\` (git-ignored) and compares with the previous run automatically.
 
-**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_0.2.0_x64-setup.exe`.
+**Installer**: `.\scripts\build-installer.ps1` → `target\installer\release\bundle\nsis\Seek_<ver>_x64-setup.exe`.
 Per-machine (Program Files — the SYSTEM service must not live in a user-writable folder). Hooks
 (`app/src-tauri/windows/hooks.nsh`): stop the service before files are replaced, `seek-service install`
 after (now idempotent: updates an existing registration), `seek-service uninstall` on uninstall; the index in
@@ -415,6 +415,40 @@ saved or announced.
 
 ## Next step
 
+**Auto-update (2026-12-20).** `app/src-tauri/src/updates.rs` (`tauri-plugin-updater`), `hooks/useUpdate.ts`,
+`components/UpdateButton.tsx` (status bar, and the "service isn't responding" screen). Checks at start and daily (every 30
+minutes after a failure) against `latest.json` on the newest GitHub release; installs only on click. Only a copy with
+`uninstall.exe` next to it checks, so builds run from this folder never offer an update. A removal in flight finishes first.
+Preview: `pnpm dev` → `/?update`.
+- **Signing key:** `%USERPROFILE%\.tauri\seek.key`, no password, not in the repo. If it is lost, installed copies can't be
+  updated any more: keep a backup. The public half is in `tauri.conf.json`; signatures carry the version (`requireSignedVersion`).
+- **Releasing:** raise the version in the root `Cargo.toml` and `app/src-tauri/tauri.conf.json`, run `.\scripts\build-installer.ps1`,
+  then publish the installer **and `latest.json`** with the `gh release create` line it prints. A release without
+  `latest.json`, a draft or a pre-release offers nothing.
+- **Not run:** a real update from one installed version to the next (admin prompt, service replaced, Seek opens again; declining
+  the prompt keeps Seek and its tray icon). It needs two releases that have the updater.
+
+**Space hover glitch (2026-12-19).** Light blocks while hovering the chart: every wedge got its own GPU layer. Hover now
+fades `fill-opacity` / `background-color`. Confirmed by the user in the real window (2026-12-22).
+
+**Faster reviews, caches deleted for good, progress bar (2026-12-19).** Builds on the entry below and replaces what it says about
+the Recycle Bin. Each drive's bin is asked once per review or removal (`DriveCache`). Caches (`Why::Clutter`) take their size from
+the index, are never walked, and are **deleted for good**, by auto-clean too; forgotten files still go to the bin. A file in use is
+skipped and its program named (`recycle::delete_for_good`); the elevated process uses `delete_strict`, which never reopens paths
+one by one (link swaps). Removal sends `removing` events for the progress bar. "Select all" includes "Builds up by itself".
+**Not run:** the real window, so the 20 s review target and the bar on a big cache (uv, 30 GB) are unmeasured.
+
+**Smart suggestions + auto-clean (2026-12-13/14), committed (`11c61fe`).** Spec `docs/superpowers/specs/2026-12-13-seek-smart-suggestions-design.md`,
+plan `docs/superpowers/plans/2026-12-13-seek-smart-suggestions.md`, ledger with every ruling in
+`.superpowers/sdd/2026-12-13-seek-smart-suggestions/progress.md`. A catalog of kinds that build up by themselves (`seek-clean`
+`catalog.rs`), cache-like folders found by behaviour (`suggest.rs`), forgotten files and Steam games (`games.rs`), and the Windows
+extras Seek leaves to Storage settings. The Decimator opens on a new **Suggestions** tab; the Overview's "Smart suggestions" row
+shows the same total. **Auto-clean** (`autoclean.rs`, Tauri `autoclean_task.rs`) removes only the kinds the user switches on,
+weekly while the PC is idle (daily when C: is under 10% free), never on battery under 50%, never with UAC; its items go to the
+Recycle Bin and are emptied after 14 days (Settings, 1-365). Windows-level kinds (update downloads, Windows temp) are review-only
+and deleted for good after one UAC prompt. Checks: `cargo test --workspace` 918, clippy clean, `pnpm test` 215, `pnpm build`,
+real-bin tests (`--ignored`) for purge and the auto-clean flow. **Not run:** the real window and a real auto-clean run on this PC.
+
 **Order agreed with the user (2026-12-08).** v0.1.0 is on GitHub Releases (2026-11-26). The hub runs on the Pi (user confirmed).
 1. **Decimator slimming**, `docs/superpowers/plans/2026-11-07-decimator-slimming.md`: Tasks 1-11 done 2026-12-08, committed with item 2.
    Much less was cut than planned: ~-300 net lines incl. tests (seek-clean 11,423 → 11,110, `cleanup.rs` 1,400 → 1,315, UI flat),
@@ -456,7 +490,7 @@ saved or announced.
    suggestions right under it, so each line ends in a button.
 5. **Linux installers**: Linux has a build for the hub only. The service and app need a Linux port first (named pipes, MFT/USN,
    Recycle Bin are Windows-only), so this is a port, not packaging. Decide the scope before starting.
-- Code signing: the user wants to avoid paid options. The Tauri updater works without a paid certificate (it uses its own key).
+- Code signing: the user wants to avoid paid options. Updates are signed with Seek's own key (see *Auto-update* above).
 
 0. **Space view in the real window (user)** — the release binaries were locked while the session ran:
    elevated: `Stop-Service SeekService`; close the Seek window; `cargo build --release -p seek-service -p seek-cli`;

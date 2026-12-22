@@ -110,13 +110,15 @@ pub fn scan_ntfs(
 
     'extents: for (lcn, clusters) in runs {
         let mut ext_off = 0u64;
-        let ext_len = clusters * cluster;
+        let ext_len = clusters
+            .checked_mul(cluster)
+            .ok_or_else(|| ScanError::Corrupt("$MFT extent too large".into()))?;
         while ext_off < ext_len {
             if mft_off >= valid {
                 break 'extents;
             }
             let n = CHUNK_BYTES.min(ext_len - ext_off).min(valid - mft_off) as usize;
-            read_exact_at(&file, &mut buf[..n], lcn as u64 * cluster + ext_off).map_err(map_io)?;
+            read_exact_at(&file, &mut buf[..n], (lcn as u64).saturating_mul(cluster).saturating_add(ext_off)).map_err(map_io)?;
             for (i, rec) in buf[..n].chunks_exact_mut(rec_size).enumerate() {
                 let frn = (mft_off + (i * rec_size) as u64) / rec_size as u64;
                 if frn < FIRST_USER_RECORD {

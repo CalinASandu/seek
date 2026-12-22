@@ -27,6 +27,8 @@ async function openClean(api: SeekApi = makeApi()) {
   const user = userEvent.setup();
   render(<App api={api} />);
   await user.click(await screen.findByRole("radio", { name: "Decimator" }));
+  // the Decimator opens on Suggestions; these tests start from Duplicates
+  await user.click(screen.getByRole("tab", { name: "Duplicates" }));
   return user;
 }
 
@@ -68,6 +70,7 @@ describe("Decimator view", () => {
     render(<App api={makeApi()} />);
     await screen.findByRole("searchbox");
     await user.keyboard("{Control>}{Shift>}d{/Shift}{/Control}");
+    await user.click(await screen.findByRole("tab", { name: "Duplicates" }));
     await scan(user);
     await expand(user, "vc_redist.x64.exe");
     await user.click(screen.getByRole("checkbox", { name: /^Select C:\\Users\\Calin\\Downloads\\vc_redist/ }));
@@ -496,7 +499,7 @@ describe("Apps, Recently removed and Settings", () => {
   it("Recently removed is a button in the head, not a tab", async () => {
     const user = await openClean();
     expect(screen.queryByRole("tab", { name: /Recently removed/ })).toBeNull();
-    expect(within(screen.getByRole("tablist", { name: "Cleanup" })).getAllByRole("tab")).toHaveLength(3);
+    expect(within(screen.getByRole("tablist", { name: "Cleanup" })).getAllByRole("tab")).toHaveLength(4);
     await user.click(screen.getByRole("button", { name: /Recently removed/ }));
     const dialog = await screen.findByRole("dialog", { name: "Recently removed" });
     expect(await within(dialog).findByText(/invoice-0382/)).toBeInTheDocument();

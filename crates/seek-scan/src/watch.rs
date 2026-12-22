@@ -3,11 +3,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecursiveMode, Watcher};
 
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// Longest a burst may last, however busy the folder stays.
+const MAX_BURST: Duration = Duration::from_secs(30);
 
 /// More changed folders than this in one burst: rescanning them one by one is no longer cheaper.
 pub const MAX_CHANGED_DIRS: usize = 2000;
@@ -43,25 +45,41 @@ impl DirWatcher {
         let root = root.to_path_buf();
         std::thread::Builder::new()
             .name("seek-dir-watch".into())
-            .spawn(move || {
-                // Ends when the watcher (and with it the sender) is dropped.
-                while let Ok(first) = rx.recv() {
-                    let mut burst = Burst::default();
-                    burst.add(&root, first);
-                    loop {
-                        match rx.recv_timeout(DEBOUNCE) {
-                            Ok(msg) => burst.add(&root, msg),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                on_change(burst.finish());
-                                break;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
-                }
-            })
+            .spawn(move || run_bursts(&rx, &root, DEBOUNCE, MAX_BURST, on_change))
             .map_err(notify::Error::io)?;
         Ok(Self { _watcher: watcher })
+    }
+}
+
+/// Groups events into bursts and reports each one; ends when the sender is dropped. A burst ends `debounce`
+/// after its last event, or after `max_burst` in all: a file that is written all the time must not hold
+/// back every report forever.
+fn run_bursts(
+    rx: &mpsc::Receiver<Option<Vec<PathBuf>>>,
+    root: &Path,
+    debounce: Duration,
+    max_burst: Duration,
+    on_change: impl Fn(Changed),
+) {
+    while let Ok(first) = rx.recv() {
+        let started = Instant::now();
+        let mut burst = Burst::default();
+        burst.add(root, first);
+        loop {
+            let left = max_burst.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                on_change(burst.finish());
+                break;
+            }
+            match rx.recv_timeout(debounce.min(left)) {
+                Ok(msg) => burst.add(root, msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    on_change(burst.finish());
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 
@@ -133,6 +151,28 @@ mod tests {
         std::fs::write(root.join("late.txt"), b"y").unwrap();
         std::thread::sleep(Duration::from_millis(3500));
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_folder_that_never_rests_is_still_reported() {
+        let root = PathBuf::from(r"C:\r");
+        let (tx, rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..40 {
+                tx.send(Some(vec![root_file()])).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        fn root_file() -> PathBuf {
+            PathBuf::from(r"C:\r\busy.log")
+        }
+        let reports = Mutex::new(0);
+        run_bursts(&rx, &root, Duration::from_millis(200), Duration::from_millis(300), |_| {
+            *reports.lock().unwrap() += 1;
+        });
+        sender.join().unwrap();
+        // 0.8 s of events 20 ms apart never leave a 200 ms gap: only the cap can end a burst
+        assert!(*reports.lock().unwrap() >= 2, "{}", reports.lock().unwrap());
     }
 
     #[test]

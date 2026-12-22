@@ -115,7 +115,13 @@ pub fn check_item(item: &ReviewItem, places: &Places, live_devices: &HashSet<Dev
                 }
             }
         }
-        Why::Duplicate | Why::Picked => return Err(OUTSIDE.into()),
+        // Windows-level clutter, deleted for good: inside a `needs_admin` catalog folder by every spelling.
+        Why::Clutter => {
+            if !spellings.iter().all(|s| places.in_admin_clutter(s)) {
+                return Err(OUTSIDE.into());
+            }
+        }
+        Why::Duplicate | Why::Picked | Why::Forgotten => return Err(OUTSIDE.into()),
     }
     Ok(())
 }

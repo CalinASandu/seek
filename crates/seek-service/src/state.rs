@@ -206,7 +206,9 @@ impl State {
                         }
                         Err(e) => {
                             tracing::warn!("index for {} unreadable ({e}); will rescan", d.display_name);
-                            let _ = std::fs::remove_file(&path);
+                            if !crate::parking::is_transient(&e) {
+                                let _ = std::fs::remove_file(&path);
+                            }
                             needs_rescan.insert(d.id);
                         }
                     }
@@ -221,7 +223,10 @@ impl State {
                 Err(seek_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     tracing::warn!("index for {} unreadable ({e}); will rescan", d.display_name);
-                    let _ = std::fs::remove_file(&path);
+                    // a file locked by another program is fine: only a damaged one goes
+                    if !crate::parking::is_transient(&e) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     needs_rescan.insert(d.id);
                 }
             }

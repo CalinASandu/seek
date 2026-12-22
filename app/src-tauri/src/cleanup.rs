@@ -25,7 +25,7 @@ use seek_clean::engine::Engine;
 use seek_clean::facts::{FileFacts, RealFacts, ScanFacts};
 use seek_clean::history::{self, History, PutBackResult, ShellBin};
 use seek_clean::leftovers;
-use seek_clean::model::{AppRow, Candidate, CommitResult, DupCopy, DupGroup, Level, LeftoverRow, Outcome, Prepared, Reason, Why};
+use seek_clean::model::{AppRow, Candidate, CommitResult, DupCopy, DupGroup, Level, LeftoverRow, Prepared, Reason, Why};
 use seek_clean::paths::canon;
 use seek_clean::remember::{self, Remembered};
 use seek_clean::protect::Places;
@@ -351,6 +351,8 @@ pub enum PrepareRequest {
     Stale { ids: Vec<u32> },
     /// Files the user ticked in a day of the Overview, by the ids `day_files` gave them.
     Picked { ids: Vec<u32> },
+    /// Items of the last Suggestions list, by the ids `clean_suggestions` gave them.
+    Suggestions { ids: Vec<u32> },
 }
 
 /// Each group becomes one `Duplicates` of its local copies (locked ones included: they count as
@@ -428,7 +430,7 @@ pub fn merge_leftovers(folders: Vec<LeftoverRow>, stale: Result<Vec<StaleFile>, 
 
 /// Facts about folders from Seek's own index, asked of the service in one request. Called from a
 /// thread that may block. If the service can't be reached, it knows nothing and the folders are walked.
-struct ServiceIndex(Arc<ServiceLink>);
+pub(crate) struct ServiceIndex(pub Arc<ServiceLink>);
 
 pub fn summary_of(f: seek_core::FolderFact) -> leftovers::Summary {
     leftovers::Summary {
@@ -473,6 +475,11 @@ pub type Listing = HashMap<u32, Candidate>;
 
 /// Row ids are never reused, so a window holding an older list can't name a row of a newer one.
 static NEXT_ROW: AtomicU32 = AtomicU32::new(1);
+
+/// A fresh row id, from the same counter as every other list.
+pub(crate) fn next_row_id() -> u32 {
+    NEXT_ROW.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Gives each row its id and keeps what it stands for. `why` is `Leftover` or `Uninstall`. A path
 /// the service reports as stale is one of Seek's own files (`StaleFile`, a leftovers list only); what
@@ -928,6 +935,8 @@ pub struct CleanState {
     core: Mutex<Option<Arc<Core>>>,
     /// What the last Leftovers list held, with the confidence it gave each row.
     listed: Mutex<Listing>,
+    /// What the last Suggestions list held, by row id.
+    pub(crate) suggested: Mutex<Listing>,
     /// What the last "what's left" list of each uninstalled app held, by app id.
     uninstall_listed: Mutex<HashMap<String, Listing>>,
     /// The uninstallers this run has started. Lives as long as the app, hidden window or not.
@@ -966,6 +975,7 @@ impl Default for CleanState {
         CleanState {
             core: Mutex::new(None),
             listed: Mutex::new(Listing::new()),
+            suggested: Mutex::new(Listing::new()),
             uninstall_listed: Mutex::new(HashMap::new()),
             uninstalls: Uninstalls::default(),
             shared: Arc::new(Shared::default()),
@@ -992,7 +1002,7 @@ impl CleanState {
 
     /// The engine, built on first use. If Windows can't name the protected places this is a plain
     /// error and nothing can be scanned or removed; it is tried again next time.
-    fn core(&self) -> Result<Arc<Core>, String> {
+    pub(crate) fn core(&self) -> Result<Arc<Core>, String> {
         let mut slot = self.core.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = slot.as_ref() {
             return Ok(c.clone());
@@ -1050,12 +1060,32 @@ impl CleanState {
         true
     }
 
+    /// The update that `finish_in_flight` made way for didn't start: removals are allowed again.
+    pub fn keep_running(&self) {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).quitting = false;
+    }
+
     /// Removes the chosen items of a review, then takes what was moved out of the results so it
     /// cannot come back through `clean_scan_state`.
-    fn commit(&self, core: &Core, token: &str, ids: &[u32], protected: &[String]) -> Result<CommitResult, String> {
+    /// `run` tags every history entry as auto-clean's (`None` = the user's own removal).
+    pub(crate) fn commit(&self, core: &Core, token: &str, ids: &[u32], protected: &[String], run: Option<&str>) -> Result<CommitResult, String> {
         let _flying = self.begin()?;
-        let result = core.engine.commit(token, ids, protected)?;
-        let moved: Vec<String> = result.items.iter().filter(|i| matches!(i.outcome, Outcome::Moved { .. })).map(|i| i.path.clone()).collect();
+        // The window's progress bar: at most one message every 100 ms, and always the last one.
+        let emit = self.emitter();
+        let last = Mutex::new(None::<Instant>);
+        let tell = |p: seek_clean::model::Removing| {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if p.done < p.total && last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+                return;
+            }
+            *last = Some(Instant::now());
+            if let Ok(serde_json::Value::Object(mut v)) = serde_json::to_value(&p) {
+                v.insert("type".into(), "removing".into());
+                emit(serde_json::Value::Object(v));
+            }
+        };
+        let result = core.engine.commit_with(token, ids, protected, run, &tell)?;
+        let moved: Vec<String> = result.items.iter().filter(|i| i.outcome.removed()).map(|i| i.path.clone()).collect();
         if !moved.is_empty() {
             self.shared.prune(&moved, &downloads_like());
         }
@@ -1071,7 +1101,7 @@ fn unexpected(r: Response) -> String {
 }
 
 /// The drives and PCs the service knows, and which of them is this PC.
-async fn fetch_context(link: &ServiceLink) -> Result<Context, String> {
+pub(crate) async fn fetch_context(link: &ServiceLink) -> Result<Context, String> {
     let devices = match link.request(Request::ListDevices).await? {
         Response::Devices { devices } => devices,
         other => return Err(unexpected(other)),
@@ -1277,6 +1307,10 @@ pub async fn clean_prepare(clean: Clean<'_>, link: State<'_, Arc<ServiceLink>>, 
             resolve_rows(why, app_id.as_deref(), &ids, &leftovers, &uninstalls)?
         }
         PrepareRequest::Picked { ids } => clean.picked.lock().unwrap_or_else(|e| e.into_inner()).resolve(&ids)?,
+        PrepareRequest::Suggestions { ids } => {
+            let listed = clean.suggested.lock().unwrap_or_else(|e| e.into_inner());
+            ids.iter().map(|id| listed.get(id).cloned().ok_or_else(|| NOT_LISTED.to_string())).collect::<Result<_, _>>()?
+        }
         PrepareRequest::Stale { ids } => {
             let found = resolve_rows(Why::Leftover, None, &ids, &clean.listed.lock().unwrap_or_else(|e| e.into_inner()), &HashMap::new())?;
             if !found.iter().all(|c| matches!(c, Candidate::StaleFile { .. })) {
@@ -1302,7 +1336,7 @@ pub async fn clean_commit(clean: Clean<'_>, token: String, ids: Vec<u32>) -> Res
     let protected = settings::protected_paths_strict()?;
     let state: Arc<CleanState> = (*clean).clone();
     // Removal happens on a thread of its own; the engine lets one commit run at a time.
-    tauri::async_runtime::spawn_blocking(move || state.commit(&core, &token, &ids, &protected))
+    tauri::async_runtime::spawn_blocking(move || state.commit(&core, &token, &ids, &protected, None))
         .await
         .map_err(|e| e.to_string())?
 }

@@ -41,6 +41,11 @@ pub fn open_path(path: &str) -> Result<(), String> {
     shell_execute("open", path, None)
 }
 
+/// Opens Windows' own Storage settings (Storage Sense and its cleanups).
+pub fn open_storage_settings() -> Result<(), String> {
+    shell_execute("open", "ms-settings:storagesense", None)
+}
+
 /// Opens the Recycle Bin in Explorer.
 pub fn open_recycle_bin() -> Result<(), String> {
     shell_execute("open", "shell:RecycleBinFolder", None)

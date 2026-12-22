@@ -130,7 +130,8 @@ pub fn get_settings() -> Settings {
 #[tauri::command]
 pub fn set_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     // Saved first: a file that can't be overwritten safely stops everything, autostart included.
-    settings::save(&settings)?;
+    // Auto-clean's own part is kept as saved: the window doesn't send it.
+    settings::change(|s| *s = settings::Settings { auto_clean: s.auto_clean.clone(), ..settings.clone() })?;
     let autolaunch = app.autolaunch();
     let result = if settings.start_with_windows { autolaunch.enable() } else { autolaunch.disable() };
     if let Err(e) = result {

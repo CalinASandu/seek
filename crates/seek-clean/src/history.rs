@@ -57,6 +57,13 @@ pub struct Entry {
     /// prompt, so Put back refuses it and points at the Recycle Bin.
     #[serde(default)]
     pub needs_admin: bool,
+    /// Deleted for good (Windows-level clutter): never in the Recycle Bin, never put back.
+    #[serde(default)]
+    pub deleted: bool,
+    /// The auto-clean run that removed it; `None` for a removal by hand. Only these are ever
+    /// emptied from the Recycle Bin by Seek.
+    #[serde(default)]
+    pub run: Option<String>,
 }
 
 /// What putting one entry back came to.
@@ -237,6 +244,16 @@ impl History {
     }
 
     /// Records, in one write, that these entries were put back. An id no longer in the file is skipped.
+    /// Auto-clean emptied these from the Recycle Bin: gone for good, never put back.
+    pub fn mark_deleted(&self, ids: &[String]) -> Result<(), String> {
+        self.change(Load::Write, |all| {
+            for e in all.iter_mut().filter(|e| ids.contains(&e.id)) {
+                e.deleted = true;
+            }
+        })
+        .map(drop)
+    }
+
     pub fn mark_put_back(&self, ids: &[String], when_ms: i64) -> Result<(), String> {
         self.change(Load::Write, |all| {
             for e in all.iter_mut().filter(|e| ids.contains(&e.id)) {

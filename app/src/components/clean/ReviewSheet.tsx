@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { useApi } from "../../api/context";
-import type { CommitResult, Level, PrepareRequest, Prepared, ReviewItem } from "../../api/types";
+import type { CleanEvent, CommitResult, Level, PrepareRequest, Prepared, ReviewItem } from "../../api/types";
 import { ICONS, iconGroup } from "../../lib/fileicons";
 import { fileName, folderOf, lockText, LEVEL_TEXT, normPath } from "../../lib/clean";
 import { formatInt, formatSize } from "../../lib/format";
@@ -67,6 +67,11 @@ function buildRows(items: ReviewItem[], open: ReadonlySet<number>, contents: Rea
 
 const plural = (n: number) => `${formatInt(n)} ${n === 1 ? "item" : "items"}`;
 
+/** Caches skip the Recycle Bin: apps and Windows make them again, and a big one would fill the bin. */
+export function deletedForGood(it: ReviewItem): boolean {
+  return it.why === "clutter";
+}
+
 export function ReviewSheet({ request, picked, contents, onProtect, onClose }: Props) {
   const api = useApi();
   const [phase, setPhase] = useState<"preparing" | "ready" | "failed" | "moving" | "done">("preparing");
@@ -130,13 +135,15 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     let n = 0;
     let bytes = 0;
     let admin = false;
+    let forGood = 0;
     for (const it of shown) {
       if (it.lock !== null || !ticked.has(it.id)) continue;
       n++;
       bytes += it.size;
       admin ||= it.needsAdmin;
+      if (deletedForGood(it)) forGood++;
     }
-    return { n, bytes, admin };
+    return { n, bytes, admin, forGood };
   }, [shown, ticked]);
 
   const toggle = (it: ReviewItem) => {
@@ -189,6 +196,7 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     if (!prepared || stats.n === 0 || phase !== "ready") return;
     const ids = shown.filter((i) => i.lock === null && ticked.has(i.id)).map((i) => i.id);
     setPhase("moving");
+    setRemoving(null);
     try {
       const r = await api.cleanCommit(prepared.token, ids);
       setResult(r);
@@ -199,10 +207,18 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
     }
   };
 
+  // The progress bar: the backend says how far the removal has got.
+  const [removing, setRemoving] = useState<Extract<CleanEvent, { type: "removing" }> | null>(null);
+  useEffect(() => {
+    if (phase !== "moving") return;
+    return api.onCleanEvent((e) => e.type === "removing" && setRemoving(e));
+  }, [api, phase]);
+
   const movedPaths = result ? result.items.filter((i) => i.outcome.kind === "moved").map((i) => i.path) : [];
+  const deletedPaths = result ? result.items.filter((i) => i.outcome.kind === "deleted").map((i) => i.path) : [];
   const close = () => {
     if (phase === "moving") return;
-    onClose(movedPaths.filter((p) => !restored.has(p)), result !== null);
+    onClose([...movedPaths.filter((p) => !restored.has(p)), ...deletedPaths], result !== null);
   };
 
   // When Recently removed could not record everything, Put back is offered only if the commit says some of
@@ -269,8 +285,8 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
 
   const title =
     phase === "done" && result
-      ? movedPaths.length > 0
-        ? `Moved ${plural(movedPaths.length)}, ${formatSize(result.movedBytes)}`
+      ? movedPaths.length + deletedPaths.length > 0
+        ? `${movedPaths.length > 0 ? "Moved" : "Deleted"} ${plural(movedPaths.length + deletedPaths.length)}, ${formatSize(result.movedBytes)}`
         : "Nothing was moved"
       : phase === "preparing"
         ? "Checking what you picked…"
@@ -278,11 +294,14 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
           ? "This couldn't go ahead"
           : stats.n === 0
             ? "Nothing to move"
-            : `Move ${plural(stats.n)} to the Recycle Bin?`;
+            : stats.forGood === stats.n
+              ? `Delete ${plural(stats.n)} for good?`
+              : `Move ${plural(stats.n)} to the Recycle Bin?`;
 
   const duplicates = request.kind === "duplicates";
-  const left = result ? result.items.filter((i) => i.outcome.kind === "left") : [];
-  const buttonText = `Move ${plural(stats.n)}${stats.admin ? "… (asks for admin)" : ""}`;
+  // A cache partly deleted (a program held some of it) is listed with what stayed.
+  const left = result ? result.items.filter((i) => i.outcome.kind === "left" || (i.outcome.kind === "deleted" && i.outcome.kept)) : [];
+  const buttonText = `${stats.forGood === stats.n && stats.n > 0 ? "Delete" : "Move"} ${plural(stats.n)}${stats.admin ? "… (asks for admin)" : ""}`;
 
   const footer =
     phase === "done" ? (
@@ -325,7 +344,10 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
               ? `${plural(movedPaths.length)} ${movedPaths.length === 1 ? "is" : "are"} in the Recycle Bin. ${
                   !canPutBack ? "" : `You can put ${movedPaths.length === 1 ? "it" : "them"} back from there, or here.`
                 }`.trim()
-              : "Everything was left where it was."}
+              : deletedPaths.length > 0
+                ? ""
+                : "Everything was left where it was."}
+            {deletedPaths.length > 0 && ` ${plural(deletedPaths.length)} deleted for good.`}
           </p>
           {result.stoppedEarly && <p className="review-warn">Removal stopped early. {result.stoppedEarly}</p>}
           {result.historyError && (
@@ -356,7 +378,7 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
                 render={(r) => (
                   <div className="rv-left">
                     <MidPath path={r.path} className="rv-path-strong" />
-                    <span className="rv-reason">{r.outcome.kind === "left" ? r.outcome.reason : ""}</span>
+                    <span className="rv-reason">{r.outcome.kind === "left" ? r.outcome.reason : r.outcome.kind === "deleted" ? r.outcome.kept : ""}</span>
                   </div>
                 )}
               />
@@ -367,10 +389,15 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
         <p className="review-warn">{problem}</p>
       ) : (
         <>
+          {phase === "moving" && removing && <Removing p={removing} />}
           <div className="review-meta">
             <span className="review-total tnum">{formatSize(stats.bytes)}</span>
             <span className="review-note">
-              They go to the Recycle Bin, so you can put them back.
+              {stats.forGood === 0
+                ? "They go to the Recycle Bin, so you can put them back."
+                : stats.forGood === stats.n
+                  ? "Deleted for good, not to the Recycle Bin. Apps and Windows make these again when they need them."
+                  : `They go to the Recycle Bin, so you can put them back. ${plural(stats.forGood)} marked as caches ${stats.forGood === 1 ? "is" : "are"} deleted for good, not to the Recycle Bin.`}
               {duplicates && " One copy of each file stays."}
               {missing > 0 && ` ${plural(missing)} ${missing === 1 ? "is" : "are"} no longer there and left out.`}
             </span>
@@ -462,6 +489,7 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
                       {it.isDir ? <span className="rv-name-text">{fileName(it.path)}</span> : <MidName name={fileName(it.path)} className="rv-name-text" />}
                       {it.level && <LevelTag level={it.level} />}
                       {it.needsAdmin && <Shielded />}
+                      {deletedForGood(it) && <span className="rv-forgood">Deleted for good, not to the Recycle Bin</span>}
                     </div>
                     {locked ? <span className="rv-locked-why">{lockText(it.lock!)}</span> : <MidPath path={it.path} className="rv-path" />}
                   </div>
@@ -494,4 +522,22 @@ export function ReviewSheet({ request, picked, contents, onProtect, onClose }: P
 
 function LevelTag({ level }: { level: Level }) {
   return <span className={`rv-level is-${level}`}>{LEVEL_TEXT[level]}</span>;
+}
+
+/** The removal's progress: a bar by bytes, how much of how much, and the item going now. */
+function Removing({ p }: { p: Extract<CleanEvent, { type: "removing" }> }) {
+  const fraction = p.totalBytes > 0 ? Math.min(1, p.doneBytes / p.totalBytes) : p.total > 0 ? p.done / p.total : 0;
+  return (
+    <div className="scanline is-on rv-removing">
+      <div className="scanline-track" role="progressbar" aria-label="Removing" aria-valuenow={Math.round(fraction * 100)}>
+        <span style={{ transform: `scaleX(${Math.max(0.01, fraction)})` }} />
+      </div>
+      <div className="scanline-row">
+        <span className="scanline-text">{p.current && <MidPath path={p.current} />}</span>
+        <span className="tnum">
+          {formatSize(p.doneBytes)} of {formatSize(p.totalBytes)}
+        </span>
+      </div>
+    </div>
+  );
 }

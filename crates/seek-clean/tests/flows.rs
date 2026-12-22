@@ -58,7 +58,7 @@ impl Drop for Cleanup {
         let entries = self.0.list();
         let ids: Vec<String> = entries
             .iter()
-            .filter(|e| e.bin_path.is_some() && e.put_back_ms.is_none())
+            .filter(|e| e.bin_path.is_some() && e.put_back_ms.is_none() && !e.deleted)
             .map(|e| e.id.clone())
             .collect();
         if ids.is_empty() {
@@ -214,4 +214,51 @@ fn leftover_with_inner_junction_goes_and_comes_back() {
     if std::fs::symlink_metadata(&junction).is_ok() {
         let _ = std::fs::remove_dir(&junction);
     }
+}
+
+#[test]
+#[ignore]
+fn auto_clean_run_tags_every_entry_then_empties_only_its_own() {
+    use seek_clean::autoclean::{purge, to_empty};
+    let fl = flow(None);
+    let mine: Vec<PathBuf> = (0..2).map(|i| fl.dir.path().join(format!("flow-auto-{i}.tmp"))).collect();
+    let by_hand = fl.dir.path().join("flow-by-hand.tmp");
+    for p in mine.iter().chain([&by_hand]) {
+        std::fs::write(p, b"seek flows: auto-clean").unwrap();
+    }
+    // Caches are deleted for good now; items auto-clean put in the bin before that still get emptied,
+    // so these go there as forgotten files.
+    let item = |p: &PathBuf| Candidate::Item { path: p.clone(), why: Why::Forgotten, is_dir: false, size: 0, files: 0, level: None, reasons: vec![] };
+
+    let prepared = fl.engine.prepare(mine.iter().map(item).collect(), &[]);
+    let ids: Vec<u32> = prepared.items.iter().map(|i| i.id).collect();
+    assert!(prepared.items.iter().all(|i| i.lock.is_none()), "{prepared:#?}");
+    fl.engine.commit_as(&prepared.token, &ids, &[], Some("auto-1")).expect("commit");
+    let prepared = fl.engine.prepare(vec![item(&by_hand)], &[]);
+    fl.engine.commit(&prepared.token, &[0], &[]).expect("commit by hand");
+
+    let entries = fl.history.list();
+    assert_eq!(entries.len(), 3);
+    let tagged: Vec<_> = entries.iter().filter(|e| e.run.as_deref() == Some("auto-1")).collect();
+    assert_eq!(tagged.len(), 2, "every item of the run is tagged: {entries:#?}");
+    // Far enough in the future that every auto-clean item is past its window.
+    let later = seek_clean::history::now_ms() + 15 * 86_400_000;
+    let old = to_empty(&entries, later, 14);
+    assert_eq!(old.len(), 2, "the removal by hand is never emptied");
+    for e in old {
+        assert_eq!(purge(e), Ok(()));
+        assert!(!seek_clean::recycle::in_bin(e.bin_path.as_deref().unwrap()));
+    }
+    let ids: Vec<String> = tagged.iter().map(|e| e.id.clone()).collect();
+    fl.history.mark_deleted(&ids).unwrap();
+    assert!(fl.history.list().iter().filter(|e| e.run.is_some()).all(|e| e.deleted));
+
+    // A cache in the same kind of run skips the bin.
+    let cache = fl.dir.path().join("flow-cache.tmp");
+    std::fs::write(&cache, b"seek flows: cache").unwrap();
+    let c = Candidate::Item { path: cache.clone(), why: Why::Clutter, is_dir: false, size: 17, files: 1, level: None, reasons: vec![] };
+    let prepared = fl.engine.prepare(vec![c], &[]);
+    fl.engine.commit_as(&prepared.token, &[0], &[], Some("auto-2")).expect("commit cache");
+    let gone = fl.history.list().into_iter().find(|e| e.run.as_deref() == Some("auto-2")).unwrap();
+    assert!(gone.deleted && gone.bin_path.is_none() && !cache.exists(), "{gone:#?}");
 }

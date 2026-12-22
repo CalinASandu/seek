@@ -6,10 +6,11 @@
 use serde::{Deserialize, Serialize};
 
 pub use seek_core::history::{DriveHistory, PastMonth};
+pub use seek_core::suggest::FoundEntry;
 pub use seek_core::{Device, DeviceId, FolderFact, ResultRow, SortKey, SpaceNode, TypeTotal};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\seek-v1";
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Largest accepted frame (share index uploads can be big).
 pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
@@ -81,6 +82,14 @@ pub enum Request {
     /// What the index knows about each folder (full paths), parallel to `paths`; `None` where the
     /// folder is not in a loaded index of this PC. Read-only.
     FolderFacts { paths: Vec<String> },
+    /// The entries directly inside each folder (full paths), parallel to `paths`; `None` where the
+    /// folder is not in a loaded index of this PC or is another user's. Read-only.
+    SuggestChildren { paths: Vec<String> },
+    /// Folders below `under` named one of `names` (any case), at least `min_size`, outermost only. Read-only.
+    SuggestFolders { under: Vec<String>, names: Vec<String>, min_size: u64 },
+    /// Files below `under` with one of `exts` (no dot; empty = any), at least `min_size`, changed before
+    /// `changed_before_ms`; largest first, at most `limit`. Read-only.
+    SuggestFiles { under: Vec<String>, exts: Vec<String>, min_size: u64, changed_before_ms: i64, limit: u32 },
     /// Storage history of an own drive (fill samples, daily folder sizes, big files that went away) from
     /// `from_ms` (unix epoch milliseconds) on. Another PC's, an app-fed or an unknown drive has none.
     HistoryGet { device_id: DeviceId, from_ms: i64 },
@@ -139,6 +148,8 @@ pub enum Response {
     SameSizeFiles { groups: Vec<SizeGroup>, next: Option<u64> },
     StaleData { files: Vec<StaleFile> },
     FolderFacts { facts: Vec<Option<FolderFact>> },
+    SuggestChildren { children: Vec<Option<Vec<FoundEntry>>> },
+    SuggestFound { found: Vec<FoundEntry> },
     Memory { report: MemoryReport },
     History { history: DriveHistory },
     /// The months, and the bytes and count of files whose arrival date can't be right (left out of the months).
@@ -288,6 +299,21 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggest_shapes_round_trip() {
+        let r = Request::SuggestFiles { under: vec!["C:\\D".into()], exts: vec!["exe".into()], min_size: 5, changed_before_ms: 9, limit: 2 };
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(json, r#"{"type":"suggestFiles","under":["C:\\D"],"exts":["exe"],"minSize":5,"changedBeforeMs":9,"limit":2}"#);
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), r);
+        let e = FoundEntry { path: "C:\\D\\a".into(), is_dir: false, size: 1, files: 1, newest_ms: 3 };
+        let found = Response::SuggestChildren { children: vec![Some(vec![e]), None] };
+        let json = serde_json::to_string(&found).unwrap();
+        assert_eq!(json, r#"{"type":"suggestChildren","children":[[{"path":"C:\\D\\a","isDir":false,"size":1,"files":1,"newestMs":3}],null]}"#);
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), found);
+        let folders = Request::SuggestFolders { under: vec![], names: vec!["cache".into()], min_size: 1 };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&folders).unwrap()).unwrap(), folders);
+    }
 
     #[test]
     fn json_shapes() {

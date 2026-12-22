@@ -1,5 +1,6 @@
 //! Seek desktop app: Tauri shell around the React UI, talking to seek-service over a named pipe.
 
+mod autoclean_task;
 mod cleanup;
 mod commands;
 mod pipe;
@@ -7,6 +8,7 @@ mod service_ctl;
 mod settings;
 mod shares;
 mod shell;
+mod updates;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +20,8 @@ use tauri::{AppHandle, Manager, WindowEvent};
 
 use cleanup::CleanState;
 use pipe::ServiceLink;
+
+const TRAY_ID: &str = "seek";
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -82,7 +86,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Seek", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Seek", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
-    let mut tray = TrayIconBuilder::with_id("seek")
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Seek")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -153,6 +157,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .manage(link.clone())
         .manage(clean.clone())
         .setup(move |app| {
@@ -166,6 +172,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { events_link.run_events(handle).await });
             let (handle, wake_link) = (app.handle().clone(), link.clone());
             tauri::async_runtime::spawn(keep_service_awake(handle, wake_link, clean.clone()));
+            autoclean_task::start(clean.clone(), Arc::new(ServiceLink::default()));
             // Shares get their own connection: a multi-megabyte index upload must not sit in front of
             // the window's searches on the shared one.
             app.manage(shares::start(Arc::new(ServiceLink::default())));
@@ -235,6 +242,12 @@ pub fn run() {
             cleanup::uninstall_start,
             cleanup::uninstall_state,
             cleanup::uninstall_leftovers,
+            autoclean_task::clean_suggestions,
+            autoclean_task::autoclean_get,
+            autoclean_task::autoclean_set,
+            autoclean_task::open_storage_settings,
+            updates::update_check,
+            updates::update_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Seek");

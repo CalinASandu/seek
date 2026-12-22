@@ -210,7 +210,11 @@ pub fn parse_data_runs(runs: &[u8]) -> Vec<(i64, u64)> {
         }
         let shift = 64 - 8 * off_bytes as u32;
         delta = (delta << shift) >> shift; // sign-extend
-        lcn += delta;
+        // a damaged list must not wrap around into a bogus (or negative) cluster number
+        match lcn.checked_add(delta) {
+            Some(next) if next >= 0 => lcn = next,
+            _ => break,
+        }
         out.push((lcn, len));
     }
     out
@@ -347,5 +351,18 @@ mod tests {
             parse_data_runs(&[0x11, 0x04, 0x10, 0x01, 0x08, 0x11, 0x02, 0x05, 0x00]),
             vec![(0x10, 4), (0x15, 2)]
         );
+    }
+
+    #[test]
+    fn damaged_run_list_does_not_overflow_or_go_negative() {
+        let max = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+        let mut two = vec![0x81, 0x01];
+        two.extend(max);
+        two.extend([0x81, 0x01]);
+        two.extend(max);
+        // the second run would overflow the cluster number: only the first is believed
+        assert_eq!(parse_data_runs(&two), vec![(i64::MAX, 1)]);
+        // a first run at cluster -1
+        assert_eq!(parse_data_runs(&[0x11, 0x01, 0xFF, 0x00]), vec![]);
     }
 }

@@ -45,12 +45,14 @@ export function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, n
 export function timeTicks(from: number, to: number): { t: number; label: string }[] {
   const span = to - from;
   const out: { t: number; label: string }[] = [];
+  if (!Number.isFinite(span)) return out; // the month loop below would never end
   if (span <= 45 * DAY) {
     const d = new Date(to);
-    let t = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    while (t >= from) {
+    // by the calendar: 7 x 24 h back from midnight lands an hour off, on the wrong day, across a clock change
+    for (let n = 0; ; n++) {
+      const t = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 7 * n).getTime();
+      if (!(t >= from)) break;
       out.unshift({ t, label: new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short" }) });
-      t -= 7 * DAY;
     }
     return out;
   }
@@ -86,6 +88,12 @@ function pointAt(points: Point[], t: number): Point | null {
   const b = points[i]!;
   const k = (t - a.t) / Math.max(1, b.t - a.t);
   return { ...a, t, used: a.used + (b.used - a.used) * k, total: a.total + (b.total - a.total) * k };
+}
+
+/** The bar a time falls in: nothing over a gap between bars. An hour of slack for a week with a clock change. */
+export function flowAt(flows: Flow[], t: number, bucketMs: number): Flow | null {
+  const f = [...flows].reverse().find((x) => x.start <= t);
+  return f && t < f.start + bucketMs + 3_600_000 ? f : null;
 }
 
 /** A rounded-top bar from the baseline: 4 px radius on the end away from it. */
@@ -178,7 +186,7 @@ export function TimeChart({ lines, focus, onFocus, flows, bucketMs, from, now, d
     if (px < M.left || px > M.left + w) return setHover(null);
     setHover(from + ((px - M.left) / Math.max(1, w)) * (now - from));
   };
-  const hoverFlow = hover === null ? null : [...flows].reverse().find((f) => f.start <= hover) ?? null;
+  const hoverFlow = hover === null ? null : flowAt(flows, hover, bucketMs);
   const tip = hover === null ? null : {
     x: x(hover),
     rows: lines

@@ -20,6 +20,8 @@ seek-scan.workspace = true
 seek-clean.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
+# Windows TLS and proxy settings; the zip feature is only for macOS and Linux bundles.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

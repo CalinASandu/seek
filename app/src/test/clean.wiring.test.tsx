@@ -37,6 +37,8 @@ async function scanned(api: SeekApi) {
   render(<App api={api} />);
   await screen.findByRole("searchbox");
   await toggleView(user);
+  // the Decimator opens on Suggestions; these tests start from Duplicates
+  await user.click(await screen.findByRole("tab", { name: "Duplicates" }));
   await user.click(await screen.findByRole("button", { name: "Scan" }));
   await waitFor(() => expect(groupButtons().length).toBeGreaterThan(5));
   await waitFor(() => expect(screen.getByRole("button", { name: "Rescan" })).toBeEnabled());
@@ -56,7 +58,7 @@ describe("Results dropped by the backend", () => {
     expect(screen.queryByRole("button", { name: "Rescan" })).toBeNull();
     expect(screen.getByText("Find files you have twice")).toBeInTheDocument();
     expect(groupButtons()).toHaveLength(0);
-    expect(document.querySelectorAll(".cl-row")).toHaveLength(0);
+    expect(document.querySelectorAll(".clean-panel:not([hidden]) .cl-row")).toHaveLength(0);
     expect(screen.queryByRole("region", { name: "Selection" })).toBeNull();
   });
 

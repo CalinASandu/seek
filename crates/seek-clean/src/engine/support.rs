@@ -38,7 +38,7 @@ pub(super) fn run_admin(
                 reason: why.clone(),
             },
         };
-        if matches!(outcome, Outcome::Moved { .. }) {
+        if outcome.removed() {
             *moved_bytes = moved_bytes.saturating_add(j.size);
         }
         out.push(ItemOutcome {

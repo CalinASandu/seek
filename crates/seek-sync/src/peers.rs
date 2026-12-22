@@ -177,11 +177,16 @@ pub fn key_from_b64(s: &str) -> Option<[u8; 32]> {
 /// This PC's static key from `<dir>/host.key` (base64 private key), created on first use.
 pub fn load_or_create_keys(dir: &Path) -> Result<Keys, Error> {
     let path = dir.join(KEY_FILE);
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Some(private) = key_from_b64(&s) {
-            return Ok(Keys::from_private(private));
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            if let Some(private) = key_from_b64(&s) {
+                return Ok(Keys::from_private(private));
+            }
+            tracing::error!("{} unreadable; creating a new key (linked PCs must link again)", path.display());
         }
-        tracing::error!("{} unreadable; creating a new key (linked PCs must link again)", path.display());
+        // a locked or unreadable file is not a missing one: a new key would unlink every PC
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {}
     }
     let keys = Keys::generate();
     std::fs::create_dir_all(dir)?;
@@ -207,6 +212,23 @@ mod tests {
             addrs: Vec::new(),
             via_hub: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_key_file_that_cannot_be_read_right_now_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let k1 = load_or_create_keys(dir.path()).unwrap();
+        // another program holds the file: writing is shared, reading is not
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(2) // FILE_SHARE_WRITE
+            .open(dir.path().join(KEY_FILE))
+            .unwrap();
+        assert!(load_or_create_keys(dir.path()).is_err());
+        drop(hold);
+        assert_eq!(load_or_create_keys(dir.path()).unwrap().public, k1.public);
     }
 
     #[test]

@@ -110,6 +110,7 @@ fn state_with(core: Arc<Core>) -> CleanState {
     CleanState {
         core: Mutex::new(Some(core)),
         listed: Mutex::new(Default::default()),
+        suggested: Mutex::new(Default::default()),
         uninstall_listed: Mutex::new(Default::default()),
         picked: Mutex::new(Default::default()),
         uninstalls: Uninstalls::default(),
@@ -922,7 +923,7 @@ impl FileFacts for DiskOnly {
     fn file_id(&self, p: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(p)
     }
-    fn recycle_block(&self, _: &Path, _: Option<usize>, _: u64) -> Option<Lock> {
+    fn recycle_block(&self, _: &Path, _: Option<usize>, _: u64, _: &seek_clean::facts::DriveCache) -> Option<Lock> {
         None
     }
 }
@@ -952,7 +953,7 @@ fn after_a_commit_the_scan_state_no_longer_lists_what_was_moved() {
     state.shared.finish(gen, &*quiet());
 
     let prepared = core.engine.prepare(vec![Candidate::Duplicates { copies: paths.clone() }], &[]);
-    let r = state.commit(&core, &prepared.token, &[0], &[]).unwrap();
+    let r = state.commit(&core, &prepared.token, &[0], &[], None).unwrap();
     assert!(matches!(r.items[0].outcome, Outcome::Moved { .. }));
     assert!(!paths[0].exists());
     let after = state.shared.state().found;
@@ -961,12 +962,12 @@ fn after_a_commit_the_scan_state_no_longer_lists_what_was_moved() {
     assert!(after[0].copies.iter().all(|c| !c.path.ends_with("a.bin")));
 
     let prepared = core.engine.prepare(vec![Candidate::Duplicates { copies: paths[1..].to_vec() }], &[]);
-    state.commit(&core, &prepared.token, &[0], &[]).unwrap();
+    state.commit(&core, &prepared.token, &[0], &[], None).unwrap();
     assert!(state.shared.state().found.is_empty(), "one copy left is no group");
     assert!(paths[2].exists(), "the last copy stays");
 
     // a rejected commit is a plain error and prunes nothing
-    assert!(state.commit(&core, "no-such-token", &[0], &[]).is_err());
+    assert!(state.commit(&core, "no-such-token", &[0], &[], None).is_err());
 }
 
 #[test]

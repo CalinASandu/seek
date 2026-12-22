@@ -127,8 +127,9 @@ your other PCs' drives too.
 
 ## Decimator
 
-Switch to **Decimator** (or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>) to win space back. Nothing is ever
-deleted outright: everything goes to the Recycle Bin, and **Recently removed** puts it back in one click.
+Switch to **Decimator** (or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>) to win space back. You see
+exactly what goes before anything is removed. Your files go to the Recycle Bin, and **Recently removed** puts them back in
+one click. Caches and other things that build up by themselves are deleted for good.
 
 <div align="center">
 <picture>
@@ -141,6 +142,8 @@ deleted outright: everything goes to the Recycle Bin, and **Recently removed** p
 - **Duplicates** compares what's inside files, not their names, so renamed copies are found too. Seek suggests
   which copy to keep, selects nothing for you, and remembers what it has read so the next scan only reads
   files that changed. *Scan faster* uses more of the disk while a scan runs.
+- **Suggestions** lists what builds up by itself (caches, temporary files, crash dumps), forgotten files and unplayed Steam games.
+- **Auto-clean** removes the kinds you switch on, once a week while you're away from the PC. It's off until you choose.
 - **Leftovers** finds folders that uninstalled apps left behind, each with how sure Seek is that it's unused.
 - **Apps** lists installed programs by size and runs their own uninstaller.
 - Every removal lists exactly what will go first, and any item can be protected so it's never offered again.
@@ -190,9 +193,13 @@ and from synthetic benchmarks. Run them yourself with `seek perf`.
 
 1. Download `Seek_<version>_x64-setup.exe` from the [latest release](https://github.com/CalinASandu/seek/releases/latest),
    or build it yourself with `.\scripts\build-installer.ps1` (it lands in `target\installer\release\bundle\nsis\`).
-2. Run it. It installs Seek for all users and registers the **Seek indexing service**. This is the only
-   admin prompt you'll see.
+2. Run it. It installs Seek for all users and registers the **Seek indexing service**. Windows
+   asks for admin rights once.
 3. Open **Seek** from the Start menu. Closing the window keeps Seek in the tray.
+
+**Updates:** once a day Seek asks GitHub whether a newer version is out and offers it in the status bar. Nothing is
+downloaded or installed until you click **Restart to update**; Windows then asks for admin rights once. Updates are
+signed, and Seek refuses any that aren't. Versions up to 0.2.0 can't update themselves: install the next one by hand.
 
 To uninstall, use **Settings → Apps**. The service is removed, and your indexes in `%ProgramData%\Seek`
 are kept in case you reinstall.
@@ -325,9 +332,10 @@ A value in `docker/.env` (`SEEK_HUB_PUBLIC`, `SEEK_HUB_LAN`) overrides what `ini
 - [x] Offline devices stay searchable
 - [x] Live updates (USN journal; changed-folder rescans everywhere else)
 - [x] Windows installer with background service
+- [x] Updates from inside the app
 - [x] Sync between your own PCs on the local network
 - [x] Space view: what fills each drive, including offline drives and other PCs
-- [x] Decimator: duplicates, leftovers of uninstalled apps and apps, every removal reversible
+- [x] Decimator: duplicates, leftovers of uninstalled apps and apps, with suggestions and auto-clean
 - [x] Optional self-hosted sync hub (Docker + Tailscale Funnel; not yet verified on a Pi)
 - [ ] macOS and Linux
 - [ ] Content search

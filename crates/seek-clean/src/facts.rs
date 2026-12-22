@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
 use crate::leftovers::{walk_into, OnCloud, Walked};
@@ -40,13 +40,19 @@ pub struct AdminAnswer {
 pub trait FileFacts: Send + Sync {
     /// Read from the disk, never the index. Never follows reparse points.
     fn stat(&self, path: &Path) -> Option<Stat>;
+    /// `stat` without walking a folder: its own entry only (size 0, one file).
+    fn stat_top(&self, path: &Path) -> Option<Stat> {
+        self.stat(path)
+    }
     /// Refuses (Err) to read a cloud placeholder, a reparse point or a folder.
     fn same_bytes(&self, a: &Path, b: &Path) -> Result<bool, String>;
     /// Volume serial and file ID.
     fn file_id(&self, path: &Path) -> Option<(u32, u64)>;
     /// The pre-checks of the spec (drive type, bin settings, capacity, path length). `inner_suffix`
     /// is `Stat::longest_inner` from the same review's stat, so the folder is walked once.
-    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock>;
+    /// `pass` keeps what each drive said for one review or one removal: asking a full bin takes
+    /// about a second, so it is asked once per drive per pass, not once per item.
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, pass: &DriveCache) -> Option<Lock>;
 }
 
 pub trait ClaimCheck: Send + Sync {
@@ -92,6 +98,13 @@ pub(crate) fn modified_ms(md: &std::fs::Metadata) -> i64 {
 pub struct RealFacts;
 
 impl FileFacts for RealFacts {
+    fn stat_top(&self, path: &Path) -> Option<Stat> {
+        let md = std::fs::symlink_metadata(path).ok()?;
+        let attrs = md.file_attributes();
+        let is_dir = attrs & ATTR_DIRECTORY != 0;
+        let size = if is_dir { 0 } else { md.len() };
+        Some(Stat { size, modified_ms: modified_ms(&md), is_dir, files: 1, reparse: attrs & ATTR_REPARSE != 0, cloud: is_cloud(attrs), unreadable: false, longest_inner: None })
+    }
     fn stat(&self, path: &Path) -> Option<Stat> {
         // symlink_metadata opens with FILE_FLAG_OPEN_REPARSE_POINT, so a link is described, not followed.
         let md = std::fs::symlink_metadata(path).ok()?;
@@ -166,8 +179,8 @@ impl FileFacts for RealFacts {
     }
 
     /// Reads the facts from this PC, then decides with `decide`. Anything it cannot read blocks.
-    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
-        recycle_block_with(path, inner_suffix, batch_bytes, volume)
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, pass: &DriveCache) -> Option<Lock> {
+        recycle_block_cached(path, inner_suffix, batch_bytes, pass, &volume)
     }
 }
 
@@ -186,12 +199,23 @@ impl FileFacts for ScanFacts {
     fn file_id(&self, path: &Path) -> Option<(u32, u64)> {
         RealFacts.file_id(path)
     }
-    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64) -> Option<Lock> {
+    fn recycle_block(&self, path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, _pass: &DriveCache) -> Option<Lock> {
         recycle_block_with(path, inner_suffix, batch_bytes, |root| {
             let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
             *known.entry(root.to_string()).or_insert_with(|| volume(root))
         })
     }
+}
+
+/// What each drive said about recycling, for one pass (see `FileFacts::recycle_block`).
+pub type DriveCache = std::sync::Mutex<std::collections::HashMap<String, Volume>>;
+
+/// `recycle_block_with`, asking `ask` about each drive at most once per `pass`.
+pub fn recycle_block_cached(path: &Path, inner_suffix: Option<usize>, batch_bytes: u64, pass: &DriveCache, ask: &dyn Fn(&str) -> Volume) -> Option<Lock> {
+    recycle_block_with(path, inner_suffix, batch_bytes, |root| {
+        let mut known = pass.lock().unwrap_or_else(|e| e.into_inner());
+        *known.entry(root.to_string()).or_insert_with(|| ask(root))
+    })
 }
 
 /// What a drive says about recycling: its type, file system and bin.
@@ -525,6 +549,97 @@ fn file_system(root: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
+/// Free bytes on the drive at `root` (`C:\\`).
+pub fn free_bytes(root: &str) -> Option<u64> {
+    let mut free = 0u64;
+    // SAFETY: NUL-terminated input, valid out-pointer.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide_z(root).as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// Free space of the drive at `root` (`C:\\`) as a share of its size.
+pub fn free_ratio(root: &str) -> Option<f64> {
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: NUL-terminated input, valid out-pointers.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide_z(root).as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    (total > 0).then(|| free as f64 / total as f64)
+}
+
+/// When `p` was last opened (unix epoch ms), only when Windows keeps that date
+/// (`NtfsDisableLastAccessUpdate` has its low bit clear). `None` = unknown.
+pub fn last_opened(p: &Path) -> Option<i64> {
+    let key = wide_z(r"SYSTEM\CurrentControlSet\Control\FileSystem");
+    let setting = read_dword(HKEY_LOCAL_MACHINE, &key, "NtfsDisableLastAccessUpdate").ok()?.unwrap_or(0x8000_0002);
+    if setting & 1 == 1 {
+        return None;
+    }
+    let t = std::fs::metadata(p).ok()?.accessed().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+}
+
+/// How long since the last keyboard or mouse input, in ms.
+pub fn idle_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: `info` is a valid LASTINPUTINFO with its size set.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return 0;
+    }
+    // SAFETY: plain call. Both counters wrap at 2^32 ms; the difference survives the wrap.
+    u64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime))
+}
+
+/// Whether the PC runs on battery, and its charge when Windows knows it (255 = unknown).
+/// A PC that can't say counts as on AC power.
+pub fn on_battery() -> (bool, Option<u8>) {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    // SAFETY: valid out-pointer.
+    if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
+        return (false, None);
+    }
+    (s.ACLineStatus == 0, (s.BatteryLifePercent <= 100).then_some(s.BatteryLifePercent))
+}
+
+/// Puts the calling thread in background mode (low I/O and memory priority) until dropped.
+pub struct BackgroundMode(bool);
+
+impl BackgroundMode {
+    pub fn enter() -> BackgroundMode {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: the pseudo handle of this thread.
+        BackgroundMode(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok())
+    }
+}
+
+impl Drop for BackgroundMode {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+        if self.0 {
+            // SAFETY: the pseudo handle of this thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+/// Steam's folder: `SteamPath` under HKCU\Software\Valve\Steam, else the usual install folders.
+pub fn steam_root() -> Option<PathBuf> {
+    let key = wide_z(r"Software\Valve\Steam");
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated key and value names; `buf`/`size` describe the buffer.
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(wide_z("SteamPath").as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size))
+    };
+    let from_reg = (rc == ERROR_SUCCESS).then(|| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        PathBuf::from(String::from_utf16_lossy(&buf[..end]).replace('/', "\\"))
+    });
+    let usual = ["ProgramFiles(x86)", "ProgramFiles"].into_iter().filter_map(std::env::var_os).map(|p| PathBuf::from(p).join("Steam"));
+    from_reg.into_iter().chain(usual).find(|p| p.join("steamapps").is_dir())
+}
+
 fn volume_total_bytes(root: &str) -> Option<u64> {
     let mut total = 0u64;
     // SAFETY: NUL-terminated input, valid out-pointer.
@@ -617,6 +732,24 @@ fn fill(f: &mut File, buf: &mut [u8]) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_pass_asks_each_drive_about_its_bin_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let ask = |root: &str| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            super::volume(root)
+        };
+        let pass = super::DriveCache::default();
+        for p in [&a, &b, &a] {
+            super::recycle_block_cached(p, None, 1, &pass, &ask);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     use super::*;
 
     const MB: u64 = 1024 * 1024;
@@ -785,7 +918,7 @@ mod tests {
 
     /// The pre-checks as the engine runs them: the length comes from the one `stat` walk.
     fn block(p: &Path) -> Option<Lock> {
-        RealFacts.recycle_block(p, RealFacts.stat(p).and_then(|s| s.longest_inner), 1)
+        RealFacts.recycle_block(p, RealFacts.stat(p).and_then(|s| s.longest_inner), 1, &Default::default())
     }
 
     #[test]
@@ -912,12 +1045,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("a.txt");
         std::fs::write(&f, b"x").unwrap();
-        assert_eq!(RealFacts.recycle_block(&f, None, 1), None);
+        assert_eq!(RealFacts.recycle_block(&f, None, 1, &Default::default()), None);
         let scan = ScanFacts::default();
-        assert_eq!(scan.recycle_block(&f, None, 1), None, "a scan judges it the same way");
-        assert_eq!(scan.recycle_block(&f, None, 1), None, "and again from what it remembers of the drive");
+        assert_eq!(scan.recycle_block(&f, None, 1, &Default::default()), None, "a scan judges it the same way");
+        assert_eq!(scan.recycle_block(&f, None, 1, &Default::default()), None, "and again from what it remembers of the drive");
         assert_eq!(
-            RealFacts.recycle_block(&d.path().join("missing"), None, 1),
+            RealFacts.recycle_block(&d.path().join("missing"), None, 1, &Default::default()),
             Some(Lock::UnsupportedPath)
         );
     }
